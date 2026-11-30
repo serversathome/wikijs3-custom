@@ -322,6 +322,7 @@ class Sites {
           showPrintBtn: true,
           showPageProgress: true,
           pageTransitions: true,
+          underlineLinks: false,
           baseFont: 'roboto',
           contentFont: 'roboto'
         },
@@ -366,6 +367,7 @@ class Sites {
             isActive: true,
             config: {
               allowHTML: true,
+              cjkFriendly: true,
               lineBreaks: true,
               linkify: true,
               multimdTable: true,
@@ -826,6 +828,7 @@ class Sites {
             isActive: true,
             config: {
               allowHTML: true,
+              cjkFriendly: true,
               lineBreaks: true,
               linkify: true,
               multimdTable: true,
@@ -876,6 +879,7 @@ class Sites {
           showPrintBtn: true,
           showPageProgress: true,
           pageTransitions: true,
+          underlineLinks: false,
           baseFont: 'roboto',
           contentFont: 'roboto'
         },

@@ -65,6 +65,33 @@
             </w-field-cap>
           </template>
         </w-input>
+        <!--
+          The address of a file, or the path of a page or a folder. The button on the end picks one with
+          the file manager -- a file is written as its `/_files/` URL, which is the step an author
+          otherwise took through Copy URL, and a page or folder as its path. Any of them can still be
+          typed or pasted, and is checked as it is typed, since a path with a space in it is a block
+          that silently loads nothing.
+        -->
+        <w-input
+          v-else-if="field.type === `file` || field.type === `page` || field.type === `folder`"
+          v-model="values[field.name]"
+          dense
+          spellcheck="false"
+          :disable="isLocked(field)"
+          :label="field.label ?? field.name"
+          :aria-label="field.label ?? field.name"
+          :required="field.required"
+          :hint="field.hint"
+          :rules="rules[field.name]">
+          <template v-if="browse && !isLocked(field)" #append>
+            <w-field-cap
+              icon="la:folder-open"
+              :aria-label="browseLabel(field)"
+              @click="browseFor(field)">
+              <w-tooltip>{{ browseLabel(field) }}</w-tooltip>
+            </w-field-cap>
+          </template>
+        </w-input>
         <w-input
           v-else
           v-model="values[field.name]"
@@ -119,9 +146,18 @@
 </template>
 
 <script setup>
+import { computed, defineAsyncComponent } from 'vue'
 import { useI18n } from 'vue-i18n'
 
+import { dialog } from '@/composables/dialog'
+import { FILES_PREFIX, assetUrl } from '@/helpers/assets'
+import { propValueProblem } from '@/helpers/blocks'
+import { normalizePagePath } from '@/helpers/pagePaths'
+import { usePageStore } from '@/stores/page'
+
 import IconPickerDialog from '@/components/IconPickerDialog.vue'
+
+const FilePickerDialog = defineAsyncComponent(() => import('@/components/FilePickerDialog.vue'))
 
 /**
  * The form a block's props make: one field per prop, in the order the block declares them.
@@ -170,8 +206,21 @@ const props = defineProps({
   locks: {
     type: Object,
     default: null
+  },
+  /**
+   * Whether a `file` field offers the file manager. Off in the administrator's form, which is about a
+   * site that need not be the one being browsed -- the manager lists the site in front of the reader,
+   * and a default picked from another site's files points at nothing.
+   */
+  browse: {
+    type: Boolean,
+    default: true
   }
 })
+
+// STORES
+
+const pageStore = usePageStore()
 
 // I18N
 
@@ -180,6 +229,114 @@ const { t } = useI18n()
 /** Whether this field's choices are `{ label, value }` objects rather than plain strings. */
 function hasValueOptions(field) {
   return (field.options ?? []).some((option) => option !== null && typeof option === 'object')
+}
+
+/** A `file` field's check: `fileAddressProblem`, said in words. */
+const rules = computed(() =>
+  Object.fromEntries(
+    props.fields.map((field) => [
+      field.name,
+      [
+        (value) => {
+          const problem = propValueProblem(field, value)
+          return problem ? t(problem) : true
+        }
+      ]
+    ])
+  )
+)
+
+/** The browse button's name, which says what it picks. */
+function browseLabel(field) {
+  switch (field.type) {
+    case 'page':
+      return t('editor.blockPicker.browsePages')
+    case 'folder':
+      return t('editor.blockPicker.browseFolders')
+    default:
+      return t('editor.blockPicker.browseFiles')
+  }
+}
+
+/**
+ * The folder a `file` field's value points into, for the file manager to open on -- beside the file
+ * being replaced. Null for anything that is not one of this wiki's files, which leaves the manager on
+ * its own default (the folder last inserted from, or the page's).
+ */
+function folderOf(value) {
+  const text = String(value ?? '').trim()
+  if (!text.startsWith(FILES_PREFIX)) {
+    return null
+  }
+  try {
+    return decodeURIComponent(text.slice(FILES_PREFIX.length).split(/[?#]/)[0])
+      .split('/')
+      .slice(0, -1)
+      .join('/')
+  } catch {
+    // -> A stray `%` that is not an escape: not a path this can say anything about
+    return null
+  }
+}
+
+/**
+ * The file manager, stacked over this form, and its answer written into the field.
+ *
+ * A stacked dialog (`FilePickerDialog`) rather than the overlay the editors open: the block picker is
+ * that overlay, and replacing it would lose the block and everything filled in on it. What comes back
+ * is always a file the prop's `accept` takes: the picker refuses a page, or a file of another kind,
+ * before it closes.
+ */
+function browseFor(field) {
+  if (field.type === 'page' || field.type === 'folder') {
+    browseTree(field)
+    return
+  }
+  dialog({
+    component: FilePickerDialog,
+    componentProps: { folderPath: folderOf(props.values[field.name]), accept: field.accept ?? null }
+  }).onOk((item) => {
+    props.values[field.name] = assetUrl(item.folderPath, item.fileName)
+  })
+}
+
+/**
+ * The same for a `page` or `folder` prop: the path written without a leading slash -- empty for the
+ * site root, which only a folder can be -- and, when the prop names a `localeProp`, the locale it was
+ * picked in written there too, or emptied for one in the locale of the page being edited, so the
+ * block goes on following its own page's locale. A locked locale is left as the administrator set it.
+ *
+ * The manager opens where the value already points -- beside the page, or in the folder -- in the
+ * locale already named, so changing it starts from there. A value that is not a path says nothing
+ * about where to start.
+ */
+function browseTree(field) {
+  const value = String(props.values[field.name] ?? '')
+  const current = propValueProblem(field, value) === null ? normalizePagePath(value) : ''
+  const localeField = field.localeProp
+    ? props.fields.find((other) => other.name === field.localeProp)
+    : null
+  let folderPath = null
+  if (field.type === 'folder') {
+    folderPath = value === '' || current ? current : null
+  } else if (current) {
+    folderPath = current.split('/').slice(0, -1).join('/')
+  }
+  dialog({
+    component: FilePickerDialog,
+    componentProps: {
+      kind: field.type,
+      folderPath,
+      startLocale: localeField ? String(props.values[localeField.name] ?? '') || null : null
+    }
+  }).onOk((item) => {
+    props.values[field.name] = item.folderPath
+      ? `${item.folderPath}/${item.fileName}`
+      : item.fileName
+    if (localeField && !isLocked(localeField)) {
+      props.values[localeField.name] = item.locale === pageStore.locale ? '' : item.locale
+    }
+  })
 }
 
 /** Whether an author may not change this field, which is never the case in the administrator's form. */

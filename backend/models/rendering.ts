@@ -9,8 +9,10 @@ import {
   pages as pagesTable
 } from '../db/schema.ts'
 import { CustomError } from '../helpers/common.ts'
+import { selfOrigin } from '../helpers/network.ts'
 import { hrefsFrom } from '../helpers/pageLinks.ts'
 import { sanitizeRender } from '../helpers/sanitizeRender.ts'
+import { isUrlProp } from './blocks.ts'
 import type { IconifyIcon } from '@iconify/types'
 import type { RenderableBlocks } from './blocks.ts'
 import type { RenderPermissions, SanitizableBlock } from '../helpers/sanitizeRender.ts'
@@ -174,6 +176,18 @@ function cssLength(value: string): string {
 }
 
 /**
+ * An `<iconify-icon>` size as the author wrote it, or `undefined` when it is not one.
+ *
+ * A number with an optional unit, or one of the keywords Iconify's `iconToSVG` understands. These are
+ * author input, and anything else is dropped rather than passed on: it could not size an icon anyway,
+ * and it ends up in `width` / `height` attributes of markup built after the sanitizer has run.
+ */
+function iconSize(value: string | undefined): string | undefined {
+  const trimmed = value?.trim() ?? ''
+  return /^(?:\d*\.?\d+(?:[a-z]{1,4}|%)?|auto|unset|none)$/i.test(trimmed) ? trimmed : undefined
+}
+
+/**
  * Turn a heading into an anchor fragment.
  *
  * Kept deliberately plain — lowercase, words joined by hyphens — because these end up in URLs that
@@ -285,7 +299,7 @@ class Rendering {
       .map((definition) => ({
         block: definition.block,
         attributes: (definition.props ?? []).map((prop) => prop.name),
-        urlAttributes: (definition.props ?? []).filter((prop) => prop.url).map((prop) => prop.name),
+        urlAttributes: (definition.props ?? []).filter(isUrlProp).map((prop) => prop.name),
         config: siteBlocks.config.get(definition.block) ?? {}
       }))
   }
@@ -445,7 +459,9 @@ class Rendering {
    *
    * The attributes are set through cheerio rather than built into the markup: they are author input,
    * and this is the difference between a value that gets escaped on the way out and one that closes
-   * the tag it was written into.
+   * the tag it was written into. `width` and `height` are the exception, since Iconify needs them to
+   * draw: they are held to what a size can be (`iconSize`), and `renderInlineSvg` escapes them too.
+   * This runs after the sanitizer, so nothing in the markup it returns is ever checked again.
    */
   private iconSvg(
     $: cheerio.CheerioAPI,
@@ -453,8 +469,8 @@ class Rendering {
     icon: IconifyIcon
   ): cheerio.Cheerio<any> {
     const customisations: IconifyIconCustomisations = {}
-    const width = element.attr('width')
-    const height = element.attr('height')
+    const width = iconSize(element.attr('width'))
+    const height = iconSize(element.attr('height'))
     const rotate = element.attr('rotate')
     const flip = element.attr('flip')
     if (width) {
@@ -1061,8 +1077,9 @@ class Rendering {
     try {
       const page = await browser.newPage()
       // -> A shell page whose only job is to load the frontend's renderer bundle. It is served by this
-      //    instance, so the bundle it loads is the one this instance's editor uses.
-      await page.goto(`http://127.0.0.1:${WIKI.config.port}/_render`, {
+      //    instance, so the bundle it loads is the one this instance's editor uses. Addressed the way
+      //    the server is bound, since one bound to a single interface does not answer on 127.0.0.1.
+      await page.goto(`${selfOrigin(WIKI.config.bindIP, WIKI.config.port)}/_render`, {
         waitUntil: 'networkidle0'
       })
       await page.waitForFunction('window.__wikiRenderReady === true', {
@@ -1132,7 +1149,7 @@ class Rendering {
 }
 
 /** How a re-render recognises the content it was made from, without carrying the content back. */
-function hashContent(content: string | null): string {
+export function hashContent(content: string | null): string {
   return createHash('sha256')
     .update(content ?? '')
     .digest('hex')

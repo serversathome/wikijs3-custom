@@ -467,7 +467,7 @@ import { notify } from '@/composables/notify'
 import { assetPath } from '@/helpers/assets'
 import {
   blockMarkdown,
-  blockPropsFilled,
+  blockPropsValid,
   initialValues,
   isCanvasBlock,
   lockedValues,
@@ -934,7 +934,7 @@ function insertSiteBlock(definition) {
   if (node?.attrs.name !== definition.block) {
     return
   }
-  if (!blockPropsFilled(definition, initialValues(definition))) {
+  if (!blockPropsValid(definition, initialValues(definition))) {
     editBlockParams(node, pos)
   } else if (isCanvasBlock(definition)) {
     editBlockContent(node, pos)
@@ -1791,6 +1791,7 @@ onMounted(async () => {
     mount: mountRef.value,
     content: pageStore.content,
     config,
+    blocks: siteBlocks,
     context: {
       pagePath: () => pageStore.path,
       pageExtensions: () => siteStore.pageExtensions,
