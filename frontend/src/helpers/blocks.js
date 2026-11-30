@@ -13,6 +13,8 @@
  * around them differs.
  */
 
+import { isValidPathSegment, normalizePagePath } from '@/helpers/pagePaths'
+
 /**
  * A value as MDC has to write it: quoted, with any quote of its own turned into an apostrophe.
  *
@@ -301,19 +303,131 @@ export function inlineAsciidocValue(value) {
 }
 
 /**
- * Whether every prop the block insists on has been given something.
+ * Whether every prop the block insists on has been given something, and every file address in the
+ * form is one a block could load.
  *
- * Asked by both the picker's Insert button and the parameters dialog's Apply: a required prop left
- * empty is a block that cannot draw anything.
+ * Asked by the picker's Insert button, the parameters dialog's Apply and the administrator's OK: a
+ * required prop left empty is a block that cannot draw anything, and so is a document at `docs/a b.pdf`.
  *
  * @param {{ props?: Array }} block A block as the API describes it.
  * @param {Record<string, unknown>} values What the author filled in, by prop name.
  * @returns {boolean}
  */
-export function blockPropsFilled(block, values) {
-  return (block.props ?? [])
-    .filter((prop) => prop.required)
-    .every((prop) => String(values[prop.name] ?? '').length > 0)
+export function blockPropsValid(block, values) {
+  return (block.props ?? []).every((prop) => {
+    const value = String(values[prop.name] ?? '')
+    if (prop.required && value.length < 1) {
+      return false
+    }
+    return propValueProblem(prop, value) === null
+  })
+}
+
+/** What `fileAddressProblem` answers, as the message that says it. */
+const FILE_ADDRESS_MESSAGES = {
+  chars: 'editor.blockPicker.fileAddress.chars',
+  escape: 'editor.blockPicker.fileAddress.escape',
+  path: 'editor.blockPicker.fileAddress.path',
+  relative: 'editor.blockPicker.fileAddress.relative',
+  url: 'editor.blockPicker.fileAddress.url'
+}
+
+/**
+ * What is wrong with a prop's value, as the locale key of the message that says so -- or null for
+ * nothing, an empty value included, which is `required`'s question.
+ *
+ * Only the kinds that address something are checked: a `file` prop's address
+ * (`fileAddressProblem`) and a `page` or `folder` prop's path (`isPagePathValue`). Asked by the form under each
+ * field, and by everything that decides whether the form may be applied.
+ *
+ * @param {{ type: string }} prop A prop as the API describes it.
+ * @param {unknown} value
+ * @returns {?string}
+ */
+export function propValueProblem(prop, value) {
+  if (prop.type === 'file') {
+    const problem = fileAddressProblem(value)
+    return problem ? FILE_ADDRESS_MESSAGES[problem] : null
+  }
+  if (prop.type === 'page') {
+    return isPagePathValue(value) ? null : 'editor.blockPicker.pagePath'
+  }
+  if (prop.type === 'folder') {
+    return isPagePathValue(value) ? null : 'editor.blockPicker.folderPath'
+  }
+  return null
+}
+
+/**
+ * Whether a `page` or `folder` prop's value is a path, or empty -- which for a folder is the site
+ * root.
+ *
+ * Asked of the path as it is LOOKED UP (`normalizePagePath`: wrapping slashes dropped, lowercased,
+ * spaces as hyphens), since that is what the block does with it -- so `/Guides/Setup` passes and
+ * `guides/../setup`, `guides//setup` or a whole URL do not. An underscore is let through: a page
+ * written before underscores became hyphens keeps its own, and is still a page to include. The backend
+ * asks the same of an administrator's default (`isPagePath` in `backend/models/blocks.ts`).
+ */
+function isPagePathValue(value) {
+  if (String(value ?? '') === '') {
+    return true
+  }
+  const path = normalizePagePath(String(value))
+  return (
+    path.length > 0 &&
+    path.split('/').every((segment) => isValidPathSegment(segment.replaceAll('_', '-')))
+  )
+}
+
+/** What an address may not carry unescaped: whitespace, control characters, and `<>"`{}|\^`. */
+const FILE_ADDRESS_FORBIDDEN = /[\s\p{Cc}<>"`{}|\\^]/u
+
+/**
+ * What is wrong with the value of a `file` prop, or null for nothing -- an empty one included, which
+ * is `required`'s question rather than this one's.
+ *
+ * Two shapes are an address a block can load: a path from the site root (`/_files/docs/a.pdf`, what
+ * the File Manager button writes), or an `http(s)` URL with a host. A path relative to the page is
+ * refused rather than resolved: nothing rewrites a block prop the way the renderer rewrites an image
+ * in markdown, so `docs/a.pdf` would load from beside whichever URL the page happened to be read at.
+ * So is a protocol-relative `//host/a.pdf`, which is a web address written without saying which one.
+ *
+ * Non-ASCII letters are fine -- a wiki file name may be in any script, and a browser encodes them on
+ * the way out. A space is not: it has to be written `%20`, and a `%` has to start an escape.
+ *
+ * The backend asks the same thing of an administrator's default (`isFileAddress` in
+ * `backend/models/blocks.ts`); the two are separate workspaces, so a change here is a change there.
+ *
+ * @param {unknown} value
+ * @returns {'chars'|'escape'|'path'|'relative'|'url'|null} The `editor.blockPicker.fileAddress.*`
+ *          message that says what is wrong.
+ */
+export function fileAddressProblem(value) {
+  const text = String(value ?? '')
+  if (text === '') {
+    return null
+  }
+  if (FILE_ADDRESS_FORBIDDEN.test(text)) {
+    return 'chars'
+  }
+  if (/%(?![0-9a-f]{2})/i.test(text)) {
+    return 'escape'
+  }
+  if (text.startsWith('//')) {
+    return 'url'
+  }
+  if (text.startsWith('/')) {
+    // -> An empty segment is `//` mid-path, or a trailing slash: a folder, not a file
+    const segments = text.split(/[?#]/)[0].slice(1).split('/')
+    return segments.some((segment) => segment === '' || segment === '.' || segment === '..')
+      ? 'path'
+      : null
+  }
+  const url = URL.parse(text)
+  if (!url) {
+    return /^[a-z][a-z\d+.-]*:/i.test(text) ? 'url' : 'relative'
+  }
+  return (url.protocol === 'http:' || url.protocol === 'https:') && url.hostname ? null : 'url'
 }
 
 /**

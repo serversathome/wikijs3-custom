@@ -3,7 +3,7 @@ import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/p
 import path from 'node:path'
 import { and, eq, inArray } from 'drizzle-orm'
 import { blocks as blocksTable, sites as sitesTable } from '../db/schema.ts'
-import { CustomError } from '../helpers/common.ts'
+import { CustomError, isValidPathSegment, normalizePagePath } from '../helpers/common.ts'
 import { readBlockPackage } from '../helpers/wkblock.ts'
 
 /** A site's directory in the block cache, which is named for its id and nothing else. */
@@ -23,8 +23,20 @@ const CACHE_ENTRY = /^block-([a-z0-9][a-z0-9-]*)(?:\.checksum|\.[0-9a-f]{12})?$/
 /** One authorable attribute of a block, as its `static definition` describes it. */
 export interface BlockProp {
   name: string
-  /** `icon` is a string holding an Iconify reference, offered with the app's icon picker. */
-  type: 'string' | 'number' | 'boolean' | 'select' | 'icon'
+  /**
+   * `icon` is a string holding an Iconify reference, offered with the app's icon picker.
+   *
+   * `file` is a string holding the address of a file -- one of the wiki's own, picked with the file
+   * manager and written as its `/_files/` URL, or a web address typed in. It is an address regardless
+   * of what else the prop says, so it is scheme-checked as `url` is (`isUrlProp`).
+   *
+   * `page` is a string holding the path of a page on this wiki, without a leading slash
+   * (`guides/setup`) -- picked with the file manager, or typed. Which LOCALE's page it is, when that is
+   * the block's question too, is another prop's value: see `localeProp`.
+   *
+   * `folder` is the same for a folder (`guides`), and empty is the site root.
+   */
+  type: 'string' | 'number' | 'boolean' | 'select' | 'icon' | 'file' | 'page' | 'folder'
   label?: string
   hint?: string
   required?: boolean
@@ -49,8 +61,71 @@ export interface BlockProp {
    * a block turns into a frame or a link is one a `javascript:` URL would run from
    * (`helpers/sanitizeRender.ts`). Not a substitute for the block checking it too: a render stored
    * before the flag was set still carries whatever was written.
+   *
+   * Implied by `type: 'file'`, which is always an address. Ask `isUrlProp` rather than reading this.
    */
   url?: boolean
+  /**
+   * The files a `file` prop may be picked from, as HTML's `accept` attribute writes them: a
+   * comma-separated list of MIME types (`application/pdf`), whole kinds (`image/*`) and extensions
+   * (`.cast`, for a format no MIME type is registered for). Absent takes any file.
+   *
+   * Asked by the file manager when an author picks a file, and nowhere else: a typed address is not
+   * held to it, since a web address need not name a file by extension, and a block still checks what
+   * it loads.
+   */
+  accept?: string
+  /**
+   * A `page` or `folder` prop's partner: the name of the block's prop that says which locale the page
+   * or folder is in, which
+   * the picker fills in along with the path -- left empty when the page picked is in the locale of the
+   * page being edited, so that the block goes on following its own page's locale. `block-include`'s
+   * `locale` is the case. Absent, a pick sets the path alone.
+   */
+  localeProp?: string
+}
+
+/** Whether a prop holds an address, which the sanitizer scheme-checks — see `BlockProp.url`. */
+export function isUrlProp(prop: BlockProp): boolean {
+  return prop.url === true || prop.type === 'file'
+}
+
+/**
+ * Whether a `file` prop's value is an address a block could load: a path from the site root with no
+ * empty, `.` or `..` segment, or an `http(s)` URL with a host. Nothing an address may not carry
+ * unescaped -- whitespace, a control character, any of `<>"`{}|\^` and the backtick -- and every `%`
+ * the start of an escape.
+ *
+ * The rule the editor's form applies (`fileAddressProblem` in `frontend/src/helpers/blocks.js`),
+ * asked again here because an administrator's default is stored and handed to every author after.
+ */
+function isFileAddress(value: string): boolean {
+  if (/[\s\p{Cc}<>"`{}|\\^]/u.test(value) || /%(?![0-9a-f]{2})/i.test(value)) {
+    return false
+  }
+  if (value.startsWith('/') && !value.startsWith('//')) {
+    return !value
+      .split(/[?#]/)[0]
+      .slice(1)
+      .split('/')
+      .some((segment) => segment === '' || segment === '.' || segment === '..')
+  }
+  const url = URL.parse(value)
+  return Boolean(url && (url.protocol === 'http:' || url.protocol === 'https:') && url.hostname)
+}
+
+/**
+ * Whether a `page` or `folder` prop's value is a path: segments that are each a valid path segment once
+ * looked up (`normalizePagePath`), with an underscore let through, since a page written before
+ * underscores became hyphens keeps its own. The editor's form asks the same (`pagePathProblem` in
+ * `frontend/src/helpers/blocks.js`).
+ */
+function isPagePath(value: string): boolean {
+  const path = normalizePagePath(value)
+  return (
+    path.length > 0 &&
+    path.split('/').every((segment) => isValidPathSegment(segment.replaceAll('_', '-')))
+  )
 }
 
 /** A block as declared by its component's `static definition`. */
@@ -88,6 +163,18 @@ export interface BlockDefinition {
    * Absent means a block on its own line, which is every block that does not say otherwise.
    */
   inline?: boolean
+  /**
+   * A block whose body is page content -- paragraphs, lists, other blocks -- edited in place, rather
+   * than a source the block reads: a tab, a spoiler, a list of steps.
+   *
+   * The Visual editor needs to be told, because the body cannot always say: an empty one, or one that
+   * is nothing but a code block, looks exactly like the body of a block that carries a source. Without
+   * this, an emptied tab came back from a save as an atom with nowhere to type.
+   *
+   * Absent leaves the editor to infer it from the body, which is right for a block whose body may be
+   * either kind -- a gallery holds a list of images or one fenced source.
+   */
+  container?: boolean
   /** Body the editor writes between the opening and closing lines when inserting the block. */
   template?: string
   /**
@@ -173,6 +260,8 @@ export interface SiteBlock {
   isChild: boolean
   /** Whether this block sits in a line of text rather than on its own line — see the definition. */
   inline: boolean
+  /** Whether this block's body is always page content, edited in place — see the definition. */
+  container: boolean
 }
 
 /**
@@ -273,8 +362,11 @@ function normalizeConfig(block: SiteBlock, config: BlockConfig): BlockConfig {
           (prop.type === 'number'
             ? typeof value === 'number' && Number.isFinite(value)
             : typeof value === 'string' &&
-              (prop.type !== 'select' ||
-                (prop.options ?? []).some((o) => optionValue(o) === value)))
+              (prop.type === 'select'
+                ? (prop.options ?? []).some((o) => optionValue(o) === value)
+                : prop.type === 'file'
+                  ? isFileAddress(value)
+                  : (prop.type !== 'page' && prop.type !== 'folder') || isPagePath(value)))
     if (!valid) {
       throw new CustomError(
         'blockConfigInvalid',
@@ -555,14 +647,13 @@ class Blocks {
         version: definition?.version ?? '',
         props: authorableProps(definition?.props),
         attributes: (definition?.props ?? []).map((prop) => prop.name),
-        urlAttributes: (definition?.props ?? [])
-          .filter((prop) => prop.url)
-          .map((prop) => prop.name),
+        urlAttributes: (definition?.props ?? []).filter(isUrlProp).map((prop) => prop.name),
         template: definition?.template ?? '',
         asciidocTemplate: definition?.asciidocTemplate ?? '',
         contentEditor: definition?.contentEditor ?? '',
         isChild: false,
-        inline: definition?.inline === true
+        inline: definition?.inline === true,
+        container: definition?.container === true
       }
     })
 
@@ -590,12 +681,13 @@ class Blocks {
         config: {},
         props: authorableProps(definition.props),
         attributes: (definition.props ?? []).map((prop) => prop.name),
-        urlAttributes: (definition.props ?? []).filter((prop) => prop.url).map((prop) => prop.name),
+        urlAttributes: (definition.props ?? []).filter(isUrlProp).map((prop) => prop.name),
         template: definition.template ?? '',
         asciidocTemplate: definition.asciidocTemplate ?? '',
         contentEditor: definition.contentEditor ?? '',
         isChild: true,
         inline: definition.inline === true,
+        container: definition.container === true,
         version: definition.version
       }))
 

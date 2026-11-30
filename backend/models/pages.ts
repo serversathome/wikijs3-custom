@@ -2604,13 +2604,51 @@ class Pages {
   }
 
   /**
+   * Set the table of contents depth of every page of a site at once — an administrator carrying a
+   * new site default over to the pages that already exist, which `buildConfig` only hands to pages
+   * created after it.
+   *
+   * Only the one key of the `config` blob: not a save, so like `setEditLock` it records no version,
+   * moves neither `updatedAt` nor anything a storage target holds (page display options are not part
+   * of what a target stores), and needs no re-render, since the stored `toc` holds every heading and
+   * the depth is applied when the page is shown. Edit-locked pages are left as they are, the same
+   * refusal `assertEditable` gives a single page, taken here as a skip so the rest still go through.
+   *
+   * @returns How many pages were changed, and how many were passed over for being locked
+   */
+  async applyTocDepth(
+    siteId: string,
+    tocDepth: { min: number; max: number }
+  ): Promise<{ updated: number; skippedLocked: number }> {
+    const updated = await WIKI.db
+      .update(pagesTable)
+      .set({
+        config: sql`jsonb_set(${pagesTable.config}, '{tocDepth}', ${JSON.stringify(tocDepth)}::jsonb, true)`
+      })
+      .where(and(eq(pagesTable.siteId, siteId), eq(pagesTable.isEditLocked, false)))
+      .returning({ id: pagesTable.id })
+    const [{ count }] = await WIKI.db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(pagesTable)
+      .where(and(eq(pagesTable.siteId, siteId), eq(pagesTable.isEditLocked, true)))
+    return { updated: updated.length, skippedLocked: count }
+  }
+
+  /**
    * Update a page. Only the fields present in the patch are touched.
+   *
+   * @param options.renderPermissions What the render may carry, in place of what the actor may put in
+   *   this page. For a save made on the page's behalf rather than as its author's own writing — Check
+   *   and Fix Content rewrites the syntax of somebody else's page and renders it again, and a render
+   *   sanitized against an administrator's permissions would bring back every embed the sanitizer once
+   *   took out of it. See `rendering.inheritedPermissions`.
    */
   async updatePage(
     siteId: string,
     id: string,
     patch: Partial<PageInput>,
-    actor: PageActor
+    actor: PageActor,
+    options: { renderPermissions?: RenderPermissions } = {}
   ): Promise<PageChange | null> {
     const results = await WIKI.db
       .select()
@@ -2710,7 +2748,7 @@ class Pages {
       Against the page as it stands, which is also what the route's own `write:pages` check asks
       about: a save never moves a page, and a retag it carries is its own permission (`write:tags`).
     */
-    const allowed = renderPermissionsFor(actor, existing)
+    const allowed = options.renderPermissions ?? renderPermissionsFor(actor, existing)
 
     // -> A render only means anything next to the content it came from, so the two move together
     let renderHrefs: string[] | undefined
