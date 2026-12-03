@@ -82,7 +82,6 @@ import { useMinWidth } from '@/composables/screen'
 import { loginLocation } from '@/helpers/loginRedirect'
 
 import { useFlagsStore } from '@/stores/flags'
-import { useLiveNoteStore } from '@/stores/liveNote'
 import { useSiteStore } from '@/stores/site'
 import { useUserStore } from '@/stores/user'
 
@@ -93,7 +92,6 @@ import MainOverlayDialog from '@/components/MainOverlayDialog.vue'
 // STORES
 
 const flagsStore = useFlagsStore()
-const liveNoteStore = useLiveNoteStore()
 const siteStore = useSiteStore()
 const userStore = useUserStore()
 
@@ -147,12 +145,6 @@ const sidenav = computed(() => [
     label: t('profile.groups'),
     icon: 'la:users'
   },
-  // -> For anybody who may read notes here -- not only create them, so that somebody who has since
-  //    lost `write:notes` can still find their own. The access answer is false on a site without
-  //    notes at all (`liveNoteStore.ensureAccess`)
-  ...(liveNoteStore.canRead
-    ? [{ key: 'notes', label: t('profile.liveNotes'), icon: 'la:sticky-note' }]
-    : []),
   {
     key: 'notifications',
     label: t('profile.notifications'),
@@ -222,15 +214,6 @@ watch(
     if (!userStore.authenticated) {
       router.replace(loginLocation(route.fullPath))
     }
-  },
-  { immediate: true }
-)
-
-// -> Asked again whenever the answer could have changed: see `accessKey`
-watch(
-  () => liveNoteStore.accessKey,
-  () => {
-    liveNoteStore.ensureAccess()
   },
   { immediate: true }
 )
@@ -353,17 +336,22 @@ $nav-shrink-max: 1199.98px;
         color: rgba(255, 255, 255, 0.75);
       }
 
+      // -> `--color-primary` follows the site's theme colour; the compiled `$primary` is always the default blue
       &.is-active {
-        background: linear-gradient(to bottom, rgba($primary, 0.25), rgba($primary, 0.1));
-        color: $primary;
+        background: linear-gradient(
+          to bottom,
+          color-mix(in srgb, var(--color-primary) 25%, transparent),
+          color-mix(in srgb, var(--color-primary) 10%, transparent)
+        );
+        color: var(--color-primary);
 
         // -> WIcon draws an Iconify reference as <iconify-icon> and anything else via q-icon
         .w-icon,
         iconify-icon {
-          color: $primary;
+          color: var(--color-primary);
         }
 
-        // -> Same lightened brand blue as the section headings; `$primary` is too dim on this surface
+        // -> Same lightened primary as the section headings; the plain primary is too dim on this surface
         @at-root .body--dark & {
           color: var(--color-primary-light);
 
