@@ -321,9 +321,9 @@
           </w-card-section>
           <w-separator />
           <w-card-actions align="right">
+            <!-- -> No `wrap`: it breaks anywhere, and a one-word label then splits mid-word ("CHEC K") -->
             <w-btn
               flat
-              wrap
               :color="actionColor"
               icon="la:sync-alt"
               :label="t(`admin.system.checkForUpdates`)"
