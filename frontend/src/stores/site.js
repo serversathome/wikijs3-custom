@@ -85,6 +85,12 @@ const BODYLESS_EDITORS = ['blog', 'feedback', 'channel', 'api', 'redirect']
 export const useSiteStore = defineStore('site', {
   state: () => ({
     id: null,
+    /**
+     * Whether no site answers to the hostname the app was loaded at — no site of that hostname and no
+     * catch-all `*` — which the bootstrap reports as a 404. `App.vue` then shows `UnknownSitePage.vue`
+     * in place of every screen, since none of them has a site to ask the server about.
+     */
+    isUnknownHost: false,
     hostname: '',
     company: '',
     contentLicense: '',
@@ -262,7 +268,8 @@ export const useSiteStore = defineStore('site', {
       showPrintBtn: true,
       showPageProgress: true,
       pageTransitions: true,
-      underlineLinks: false
+      underlineLinks: false,
+      collapseHeaderOnScroll: false
     },
     sideDialogShown: false,
     sideDialogComponent: '',
@@ -284,7 +291,8 @@ export const useSiteStore = defineStore('site', {
     */
     navigation: {
       showParentLink: false,
-      showFolderPages: false
+      showFolderPages: false,
+      truncateItems: false
     },
     /*
       Where "Go up" leads from the base menu on screen -- `{ locale, path }`, or null where there is
@@ -533,6 +541,19 @@ export const useSiteStore = defineStore('site', {
         }
       })
     },
+    /**
+     * @param {object} [opts]
+     * @param {?string} [opts.tool] The tool to open on, by its id in `tools/index.js`. Absent, the
+     *        one this browser last used.
+     */
+    openTools(opts) {
+      this.$patch({
+        overlay: 'Tools',
+        overlayOpts: {
+          tool: opts?.tool ?? null
+        }
+      })
+    },
     async loadSite(hostname) {
       try {
         // -> The locale descriptors come alongside rather than after, so the selector's label is
@@ -608,7 +629,8 @@ export const useSiteStore = defineStore('site', {
         },
         navigation: {
           showParentLink: Boolean(siteInfo.navigation.showParentLink),
-          showFolderPages: Boolean(siteInfo.navigation.showFolderPages)
+          showFolderPages: Boolean(siteInfo.navigation.showFolderPages),
+          truncateItems: Boolean(siteInfo.navigation.truncateItems)
         },
         /*
           Flattened to one boolean apiece: what this store is asked is whether an editor is on, and

@@ -72,11 +72,16 @@ before working in an area — and add to it there, not here:
   `personal-access-tokens` (`config.scope`, `requestUser(req)`), `content-fixes` (Check and Fix
   Content: the fixes, the browser-driven run, one commit per run), `image-editor` (the file
   manager's image editor and resize), `maintenance` (a site's read-only / restricted mode,
-  `config.maintenance` on routes), `block-config` (an admin's per-site block defaults and locks)
+  `config.maintenance` on routes), `csp` (the Content-Security-Policy and framing headers, the nonce,
+  what features add to the policy), `block-config` (an admin's per-site block defaults and locks)
   `cli` (the management CLI, `backend/cli.ts`), `confluence-import` (Import from Confluence:
   both backup formats, who decides paths and who decides content), `dokuwiki-import` (Import from
-  DokuWiki: the data directory as the source, namespaces as folders) and `xwiki-import` (Import from
-  XWiki: the XAR as the source, spaces as folders, references keyed alike on both sides).
+  DokuWiki: the data directory as the source, namespaces as folders), `xwiki-import` (Import from
+  XWiki: the XAR as the source, spaces as folders, references keyed alike on both sides),
+  `mediawiki-import` (Import from MediaWiki: the XML dump read by offset, never whole, titles keyed
+  alike on both sides), `columns` (a page laid out in columns: MDC and AsciiDoc roles to plain
+  `<div>`s, the Visual editor's nodes, the way back from HTML) and `tools`
+  (the Tools overlay: the catalogue, lazy-loaded tools, the broken link finder).
   **Fork:** `apprise` (Admin → Notifications → Apprise); every fork change is listed in `FORK.md`.
 - **Procedures** — `.claude/skills/`: `throwaway-instance` boots, scripts and tears down a
   disposable instance.
@@ -230,8 +235,9 @@ than against `manage:system` alone — stopping at the root permission would lea
 handing out `manage:groups`, and `manage:groups` handing back `manage:users`, with neither step
 looking like an escalation on its own.
 
-Three rules follow, and they are enforced in `api/users.ts` and `api/groups.ts` rather than in the
-models, since they are questions about the CALLER:
+Four rules follow, and they are enforced in `api/users.ts`, `api/groups.ts` and the SCIM controller
+(through `helpers/userGuards.ts`) rather than in the models, since they are questions about the
+CALLER:
 
 - **Nobody but `manage:system` moves a user in or out of an elevated group** — on create as well as
   on edit, and in both directions. Creating an account already inside one is the same act as
@@ -239,8 +245,18 @@ models, since they are questions about the CALLER:
 - **`manage:users` may not touch an account that belongs to a `manage:system` group at all**
   (`systemUserGuard`). That guard is `manage:system` only, not the whole list: a `manage:groups`
   account is protected from being re-grouped, not from being renamed.
+- **Nobody but `manage:system` takes over or shuts out an account in an elevated group**
+  (`elevatedUserGuard`): setting its password, resetting its 2FA, changing its email (where a reset
+  link lands, and what a provider login is matched on), its active or verified state or its local
+  login flags, deleting it, and through SCIM changing its email or `active` or deprovisioning it.
+  Without this the membership rule is a formality: whoever can sign in as a `manage:groups` account
+  holds `manage:groups`. Compared, not refused when present, since the user editor and a SCIM
+  connector both send the whole user back. The account's own holder is never stopped.
 - **The two group-editing rungs stop at different places** (`elevatedGroupGuard`): `manage:groups` is
-  stopped only by `manage:system`, `write:groups` by any of the five.
+  stopped only by `manage:system`, `write:groups` by any of the five. Past that line a group is
+  closed whole — its members, name, redirects, 2FA requirement and page rules — not only its
+  membership. The name especially: a provider's group claim is matched to wiki groups by name
+  (`users.applyProviderGroups`), so renaming an elevated group is staffing it.
 
 The list is exposed to clients as a single `isElevated` boolean on `GroupCore`, never as the
 permissions themselves — a caller who may not read a group still has to know which ones its controls
@@ -262,7 +278,12 @@ part of `manage:system` as they were. A webhook's `authHeader` is sent verbatim 
 `Authorization` header of every delivery, so it is a credential for somebody else's service: it
 reads back as `SENSITIVE_MASK` for a caller who may not change webhooks, and the mask posted back
 means "unchanged", the same contract module props use. Whoever may edit still sees the value — the
-field is theirs to correct. Don't "helpfully"
+field is theirs to correct. **Where a webhook may be delivered is not theirs to widen**: delivery
+reaches public addresses only, unless `manage:system` turns on `webhookAllowPrivateNetworks` or
+`webhookAllowLoopback` under Admin → Security; a cloud metadata service never. The check is on the
+address connected to (`webhookLookup` in `models/hooks.ts`, the storage targets' rule), and
+`lastErrorMessage` — which `read:webhooks` reads — never carries an address or a raw socket error,
+which would map the network for whoever can read it. Don't "helpfully"
 accept `manage:sites` on a theme or storage route — the disjointness is the point, and the general
 site update (`PUT /sites/:siteId`) refuses a `theme` key for the same reason.
 
@@ -279,7 +300,7 @@ page, no row meaning the page creator, and never part of a page version.
 | Permission | May | May not |
 | ---------- | --- | ------- |
 | `write:users` | create an account | change any existing one; see the list (that is `read:users`); create into an elevated group |
-| `write:groups` | create a group, rename it, write its page rules, staff an ordinary one | change what a group is ALLOWED to do (the Permissions tab); delete a group; staff an elevated one |
+| `write:groups` | create a group, rename it, write its page rules, staff an ordinary one | change what a group is ALLOWED to do (the Permissions tab); delete a group; staff, rename or otherwise change an elevated one |
 
 **Adding a global permission is the maintainer's call, not yours.** The list is not frozen, but a new
 name reshapes who can do what across the whole instance and every existing group silently lacks it —

@@ -1,7 +1,60 @@
 import type { FastifyInstance } from 'fastify'
 import { CORS_MODES } from '../../helpers/security.ts'
+import { CSP_MODES, FRAMING_MODES } from '../../helpers/csp.ts'
 
 export async function registerSchemas(app: FastifyInstance): Promise<void> {
+  /**
+   * CSP SETTINGS - The Content-Security-Policy as the admin area edits it
+   */
+  app.addSchema({
+    $id: 'CspSettings',
+    type: 'object',
+    required: ['mode', 'directives'],
+    properties: {
+      mode: {
+        type: 'string',
+        enum: CSP_MODES,
+        description:
+          '`REPORT_ONLY` sends the policy as `Content-Security-Policy-Report-Only`: nothing is blocked, and what would have been is reported. Applies at once, to the next document served.'
+      },
+      directives: {
+        type: 'object',
+        maxProperties: 32,
+        additionalProperties: {
+          type: 'array',
+          maxItems: 100,
+          items: { type: 'string', maxLength: 512 }
+        },
+        description:
+          'Directive name to its sources, e.g. `{ "img-src": ["\'self\'", "https:"] }`. What the wiki\'s own features need is added to it per site as it is sent, where the policy restricts the resource concerned. `frame-ancestors` is the framing setting\'s and `report-to` is not supported.'
+      }
+    }
+  })
+
+  /**
+   * FRAMING SETTINGS - Who may embed the wiki's documents in a frame
+   */
+  app.addSchema({
+    $id: 'FramingSettings',
+    type: 'object',
+    required: ['mode', 'origins'],
+    properties: {
+      mode: {
+        type: 'string',
+        enum: FRAMING_MODES,
+        description:
+          "Applies regardless of what the CSP mode is. `NONE` is `X-Frame-Options: DENY` and `SELF` is `SAMEORIGIN`, on every response as before. `ORIGINS` is `frame-ancestors 'self'` plus `origins` on HTML documents, and no `X-Frame-Options`, which cannot express a list. Applies at once."
+      },
+      origins: {
+        type: 'array',
+        maxItems: 50,
+        items: { type: 'string', maxLength: 255 },
+        description:
+          'CSP host or scheme sources, such as `https://intranet.example.com` or `https://*.example.com`.'
+      }
+    }
+  })
+
   /**
    * SECURITY CONFIG - Used both ways: as the response, and as a partial update body
    */
@@ -21,14 +74,8 @@ export async function registerSchemas(app: FastifyInstance): Promise<void> {
         description:
           'Hostnames, one per line or comma-separated, for `HOSTNAMES` mode; a regular expression for `REGEX` mode. Ignored otherwise.'
       },
-      enforceCsp: {
-        type: 'boolean'
-      },
-      cspDirectives: {
-        type: 'string',
-        maxLength: 8192,
-        description: "Directives separated by `;`, e.g. `default-src 'self'; img-src * data:`."
-      },
+      csp: { $ref: 'CspSettings#' },
+      framing: { $ref: 'FramingSettings#' },
       enforceHsts: {
         type: 'boolean'
       },
@@ -36,10 +83,6 @@ export async function registerSchemas(app: FastifyInstance): Promise<void> {
         type: 'integer',
         minimum: 0,
         description: 'Seconds. Must be greater than zero when HSTS is enforced.'
-      },
-      disallowIframe: {
-        type: 'boolean',
-        description: '`X-Frame-Options: DENY` when on, `SAMEORIGIN` when off.'
       },
       enforceSameOriginReferrerPolicy: {
         type: 'boolean',
@@ -64,6 +107,36 @@ export async function registerSchemas(app: FastifyInstance): Promise<void> {
         items: { type: 'string', maxLength: 64 },
         description:
           'Non-public addresses the wiki may still reach when it downloads a URL it was handed — an identity provider’s picture, an image the HedgeDoc import copies — as single addresses or CIDR subnets (`10.0.0.5`, `10.0.0.0/24`, `fd00::/8`). EMPTY — the default — allows none: only the public internet is reached, since such a URL comes from a claim or content somebody else controls. Applies at once.'
+      },
+      storageAllowLocalCredentials: {
+        type: 'boolean',
+        description:
+          'Whether a storage target left without credentials may connect as this server: an IAM role, a workload or managed identity, the AWS / Google / Azure SDK environment variables and credential files, and for a git target the server’s own SSH keys, SSH agent, ssh config and git credential helpers, plus a private key read from a file path. Such a target still connects only to its provider’s own endpoint, never to a custom one. Off — the default — every credential has to be entered in the target’s configuration. Applies at once.'
+      },
+      storageAllowPrivateNetworks: {
+        type: 'boolean',
+        description:
+          'Whether a storage target may connect to a private address — `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7` and the other ranges that are not on the public internet — such as a MinIO, Git or SFTP server inside the wiki’s own network. Loopback is `storageAllowLoopback`. A cloud metadata service (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `100.100.100.200`, …) is never reachable. Off by default. Applies at once.'
+      },
+      storageAllowLoopback: {
+        type: 'boolean',
+        description:
+          'Whether a storage target may connect to this machine itself: `127.0.0.0/8`, `::1` and `0.0.0.0`. Off by default. Applies at once.'
+      },
+      storageAllowExternalPaths: {
+        type: 'boolean',
+        description:
+          'Whether a folder a storage target writes into — a Local Disk target’s path, a git target’s working copy — may be anywhere on this server rather than a folder of its own inside the data directory. Even on, it may not be the wiki’s installation folder or anything inside it but the data directory, nor contain the data directory, and two targets may not share a folder. Off by default. Applies at once.'
+      },
+      webhookAllowPrivateNetworks: {
+        type: 'boolean',
+        description:
+          'Whether a webhook may be delivered to a private address — `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `fc00::/7` and the other ranges that are not on the public internet — such as an automation or chat server inside the wiki’s own network. Loopback is `webhookAllowLoopback`. A cloud metadata service (`169.254.0.0/16`, `fe80::/10`, `fd00:ec2::254`, `100.100.100.200`, …) is never reachable. Off by default. Applies at once.'
+      },
+      webhookAllowLoopback: {
+        type: 'boolean',
+        description:
+          'Whether a webhook may be delivered to this machine itself: `127.0.0.0/8`, `::1` and `0.0.0.0`. Off by default. Applies at once.'
       },
       uploadMaxFileSize: {
         type: 'integer',

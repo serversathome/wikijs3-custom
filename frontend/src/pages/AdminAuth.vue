@@ -11,20 +11,6 @@
         </div>
       </div>
       <div class="flex-none flex items-center">
-        <w-btn-toggle
-          class="mr-4"
-          v-model="state.displayMode"
-          push
-          no-caps
-          :toggle-color="dark.isActive ? `white` : `black`"
-          :toggle-text-color="dark.isActive ? `black` : `white`"
-          :text-color="dark.isActive ? `white` : `black`"
-          :color="dark.isActive ? `dark-1` : `white`"
-          :options="[
-            { label: t('admin.auth.strategies'), value: 'strategies' },
-            { label: t('admin.auth.config'), value: 'config' }
-          ]" />
-        <w-separator class="mr-4" vertical />
         <w-btn
           class="mr-2 acrylic-btn"
           icon="la:question-circle"
@@ -55,6 +41,12 @@
       </div>
     </div>
     <w-separator inset />
+    <div class="px-4 pt-4">
+      <w-tabs v-model="state.displayMode" no-caps inline-label :aria-label="t('admin.auth.title')">
+        <w-tab name="strategies" icon="la:key" :label="t('admin.auth.strategies')" />
+        <w-tab name="config" icon="la:sliders-h" :label="t('admin.auth.config')" />
+      </w-tabs>
+    </div>
     <!-- ========================================== -->
     <!-- STRATEGIES -->
     <!-- ========================================== -->
@@ -126,9 +118,7 @@
                   </w-avatar>
                 </w-item-section>
                 <w-item-section>
-                  <w-item-label
-                    ><strong>{{ str.title }}</strong></w-item-label
-                  >
+                  <w-item-label><strong>{{ str.title }}</strong></w-item-label>
                   <w-item-label caption lines="2">{{ str.description }}</w-item-label>
                 </w-item-section>
               </w-item>
@@ -243,9 +233,7 @@
                           class="text-caption"
                           v-else-if="state.strategy.autoEnrollGroups?.length === 1">
                           <i18n-t keypath="admin.users.groupSelected">
-                            <template #group
-                              ><strong>{{ selectedGroupName }}</strong></template
-                            >
+                            <template #group><strong>{{ selectedGroupName }}</strong></template>
                           </i18n-t>
                         </div>
                       </template>
@@ -346,6 +334,7 @@
                         dense
                         no-autofill
                         :type="inputTypeFor(cfg)"
+                        :min="cfg.min"
                         :aria-label="cfg.title"
                         :disable="cfg.readOnly"
                         @focus="(ev) => selectStoredSecret(ev, cfg)" />
@@ -502,6 +491,25 @@
                 :aria-label="t(`admin.auth.allowPersonalTokens`)" />
             </w-item-section>
           </w-item>
+          <w-separator class="my-2" inset />
+          <w-item tag="label">
+            <blueprint-icon class="self-start" icon="password-reset" />
+            <w-item-section>
+              <w-item-label>{{ t(`admin.auth.clearCredentialsOnProviderLink`) }}</w-item-label>
+              <w-item-label caption>
+                {{ t(`admin.auth.clearCredentialsOnProviderLinkHint`) }}
+              </w-item-label>
+              <div class="mt-1 text-caption text-deep-orange flex items-start">
+                <w-icon class="mr-1 mt-px" name="la:exclamation-triangle" size="xs" />
+                <span>{{ t(`admin.auth.clearCredentialsOnProviderLinkWarning`) }}</span>
+              </div>
+            </w-item-section>
+            <w-item-section avatar>
+              <w-toggle
+                v-model="state.config.clearCredentialsOnProviderLink"
+                :aria-label="t(`admin.auth.clearCredentialsOnProviderLink`)" />
+            </w-item-section>
+          </w-item>
         </w-card>
       </div>
     </div>
@@ -567,7 +575,8 @@ const state = reactive({
     allowPasskeys: true,
     passkeyRpId: '',
     allowProfileEditing: true,
-    allowPersonalTokens: true
+    allowPersonalTokens: true,
+    clearCredentialsOnProviderLink: false
   },
   // -> Read only, and only to warn: with the proxy headers untrusted, a redirect strategy's
   //    callback URL carries the proxy's protocol and host rather than the wiki's
@@ -814,7 +823,8 @@ async function save() {
         allowPasskeys: state.config.allowPasskeys,
         passkeyRpId: state.config.passkeyRpId,
         allowProfileEditing: state.config.allowProfileEditing,
-        allowPersonalTokens: state.config.allowPersonalTokens
+        allowPersonalTokens: state.config.allowPersonalTokens,
+        clearCredentialsOnProviderLink: state.config.clearCredentialsOnProviderLink
       }
     }).json()
     if (!resp?.ok) {

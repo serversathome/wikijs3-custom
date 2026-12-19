@@ -372,6 +372,25 @@ export function attachmentDisposition(fileName: string): string {
 export const MAX_PATH_SEGMENT_BYTES = 240
 
 /**
+ * Longest a whole page path may be, in characters, counted as `pathLength` counts them.
+ *
+ * `pages.path` is `varchar(255)`, and so is every column a page path is copied into (`pageHistory`,
+ * `pageLinks.targetPath`). A segment's own limit says nothing about the path, which is several of them
+ * joined, so a deep enough folder could otherwise reach a path the database refuses with a bare query
+ * error. Checked wherever a page's path is decided: `pagePathToWrite`, and a folder rename, move or
+ * copy, which decides the path of every page under it (`tree.assertPagePathsFit`).
+ */
+export const MAX_PAGE_PATH_LENGTH = 255
+
+/**
+ * The length of a path as Postgres counts a `varchar`: in characters, so an emoji or another
+ * character outside the BMP is one, not the two UTF-16 code units `.length` would count.
+ */
+export function pathLength(path: string): number {
+  return [...path].length
+}
+
+/**
  * What one segment of a page or folder path may be made of: letters and digits of any script, the
  * combining marks some scripts cannot be written without, and the hyphen — between them, never at
  * either end.
@@ -509,6 +528,12 @@ export function pagePathToWrite(input: string, current?: string): string {
     throw new CustomError(
       'pageInvalidPath',
       `A page path may only contain letters, numbers, hyphens and slashes, and each part of it be at most ${MAX_PATH_SEGMENT_BYTES} bytes long.`
+    )
+  }
+  if (pathLength(path) > MAX_PAGE_PATH_LENGTH) {
+    throw new CustomError(
+      'pagePathTooLong',
+      `A page path may be at most ${MAX_PAGE_PATH_LENGTH} characters long, and this one is ${pathLength(path)}.`
     )
   }
   return path
@@ -702,21 +727,34 @@ export function getTypeDefaultValue(type: string): string | number | boolean | u
 export type ModulePropDeclaration = ModulePropDefinition | string
 
 /**
- * What a prop holding a path ON THIS SERVER is allowed to point at.
+ * What a prop holding a path ON THIS SERVER is, which decides what it may point at.
  *
- * `data` is somewhere inside the wiki's own data directory. A site administrator may set one freely:
- * that directory is already the wiki's to write, so aiming a site's content tree at another folder
- * in it reaches nothing they did not have.
+ * `data` is a folder a target writes into: its own folder inside the wiki's data directory, or
+ * anywhere on the machine once the operator allows it with `security.storageAllowExternalPaths`
+ * (`storage.checkLocalPath`).
  *
- * `system` is a path anywhere on the machine — a binary to execute, a private key to read. That is
- * the operator's business rather than a site's, so only `manage:system` may set one. Confining it to
- * the data directory instead would be no use: git is not installed there.
+ * `credential` is a file a target READS a credential from — a private key. That is the machine's
+ * credential rather than one entered for the target, so it is set and read only while the operator
+ * allows local credentials (`security.storageAllowLocalCredentials`).
  *
  * Absent on every prop that is not a local path at all, which includes the ones that look like one:
  * an object store's key prefix and an SFTP base path name a place on somebody else's server, where
  * this process has no reach of its own.
  */
-export type ModuleLocalPathScope = 'data' | 'system'
+export type ModuleLocalPathScope = 'data' | 'credential'
+
+/**
+ * What a prop means to git, for a value the module puts on git's command line.
+ *
+ * `remote` is a repository's address. Git also reads a path or a `file://` URL there as a repository
+ * on THIS machine, and runs `receive-pack` in it, which takes its `config` from that folder — so a
+ * folder laid out as a repository by somebody else is a command run on the next push. So a remote
+ * has to reach another machine, for every caller (`storage.checkGitRemote`).
+ *
+ * `branch` is a branch name, held to git's own rules for everybody (`isValidBranchName`), since a
+ * name starting with a dash is an option to the commands it is given to.
+ */
+export type ModuleGitValue = 'remote' | 'branch'
 
 export interface ModulePropDefinition {
   type: string
@@ -727,8 +765,12 @@ export interface ModulePropDefinition {
   enumDisplay?: string
   multiline?: boolean
   sensitive?: boolean
+  credentialScope?: boolean
   readOnly?: boolean
   localPath?: ModuleLocalPathScope
+  git?: ModuleGitValue
+  pattern?: string
+  min?: number
   icon?: string
   order?: number
   if?: unknown[]
@@ -744,10 +786,32 @@ export interface ModuleProp {
   enumDisplay: string
   multiline: boolean
   sensitive: boolean
+  /**
+   * This prop says what the module's credentials are presented to: the host, or the repository on it. A stored secret is kept only for the destination it was entered for, so a patch
+   * changing one of these drops every sensitive prop it does not set again — otherwise whoever may
+   * edit the target but was never shown its password could point the target at a server of their
+   * own and have the next sync deliver the password there. See `storage.buildConfig`.
+   */
+  credentialScope: boolean
   /** Shown but not editable — the module declares something this server cannot currently change. */
   readOnly: boolean
   /** Null unless this prop holds a path on this server. See `ModuleLocalPathScope`. */
   localPath: ModuleLocalPathScope | null
+  /** Null unless git reads this prop. See `ModuleGitValue`. */
+  git: ModuleGitValue | null
+  /**
+   * A regular expression a string value has to match in full, or null. Written without `^` and `$`:
+   * the check anchors it, so an alternation cannot leave one end open. Checked for every caller by
+   * `storage.validateConfig`, and only there: no other kind of module enforces it. Make it match the
+   * empty string when leaving the prop unset is allowed, and say in the `hint` what it requires,
+   * since the refusal quotes the hint.
+   */
+  pattern: string | null
+  /**
+   * The lowest value a number prop may be set to, or null. Checked by every module kind's
+   * `validateConfig`, and handed to the admin area's input as its native `min`.
+   */
+  min: number | null
   icon: string
   order: number
   if: unknown[]
@@ -779,6 +843,15 @@ export function isSensitiveMask(prop: ModuleProp, value: unknown): boolean {
 }
 
 /**
+ * Whether a prop is in use under a given config, i.e. whether every one of its `if` conditions holds.
+ * The server-side half of the admin area's `configIfCheck`, which hides a prop whose conditions do
+ * not hold.
+ */
+export function modulePropApplies(prop: ModuleProp, config: Record<string, any>): boolean {
+  return (prop.if as Array<{ key: string; eq: unknown }>).every((c) => config[c?.key] === c?.eq)
+}
+
+/**
  * A path prop's value as an absolute path on this server.
  *
  * Relative to the install directory, which is what every hint on these props promises and what the
@@ -794,7 +867,26 @@ export function dataPathRoot(): string {
 }
 
 /**
- * Whether a path is the wiki's data directory, or something inside it.
+ * The folders the wiki keeps for itself at the top of its data directory.
+ *
+ * `cache` is derived data the models fill and sweep (served files, unpacked blocks, icons, import
+ * staging); `secure` holds credentials written out of a module's config, such as a git target's SSH
+ * key. A storage target pointed into either could read them or write over them, so
+ * `storage.localPathRefusal` refuses both, to every caller. Anything new the wiki
+ * writes under the data directory goes in one of these, through `internalDataPath`, or on this list.
+ */
+export const INTERNAL_DATA_DIRS = ['cache', 'secure'] as const
+
+export type InternalDataDir = (typeof INTERNAL_DATA_DIRS)[number]
+
+/** A path inside one of the wiki's own folders under the data directory. */
+export function internalDataPath(dir: InternalDataDir, ...segments: string[]): string {
+  return path.join(dataPathRoot(), dir, ...segments)
+}
+
+/**
+ * A path's segments below the data directory: empty for the data directory itself, and null for a
+ * path that is not inside it.
  *
  * Compared as resolved paths through `path.relative` rather than as strings, because a prefix test
  * would accept `/data/wiki-elsewhere` for a data directory of `/data/wiki` — the sibling whose name
@@ -803,16 +895,17 @@ export function dataPathRoot(): string {
  *
  * Symlinks are not resolved: the check is about what an administrator may WRITE in a settings field,
  * and following links would need the path to exist, which the folder a target is about to create
- * does not yet.
+ * does not yet. Nothing the wiki writes under the data directory is a link.
  */
-export function isWithinDataPath(value: string): boolean {
-  const root = dataPathRoot()
-  const resolved = resolveLocalPath(value)
-  if (resolved === root) {
-    return true
+export function dataPathSegments(value: string): string[] | null {
+  const relative = path.relative(dataPathRoot(), resolveLocalPath(value))
+  if (relative.length < 1) {
+    return []
   }
-  const relative = path.relative(root, resolved)
-  return relative.length > 0 && !relative.startsWith('..') && !path.isAbsolute(relative)
+  if (relative.startsWith('..') || path.isAbsolute(relative)) {
+    return null
+  }
+  return relative.split(path.sep)
 }
 
 /**
@@ -855,8 +948,12 @@ export function parseModuleProps(
       enumDisplay: def.enumDisplay || 'select',
       multiline: def.multiline || false,
       sensitive: def.sensitive || false,
+      credentialScope: def.credentialScope || false,
       readOnly: def.readOnly || false,
       localPath: def.localPath ?? null,
+      git: def.git ?? null,
+      pattern: def.pattern ?? null,
+      min: def.min ?? null,
       icon: def.icon || 'rename',
       order: def.order || 100,
       if: def.if ?? []

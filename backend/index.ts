@@ -37,20 +37,21 @@ import { runStartupChecks } from './core/startupChecks.ts'
 import { grantsScope, requiredScope } from './models/personalTokens.ts'
 import { SESSION_MAX_AGE_DAYS } from './models/sessions.ts'
 import { replayedKeyId } from './mcp/inject.ts'
-import { legacyPathRedirect, renderAppShell } from './helpers/appShell.ts'
+import { legacyPathRedirect, renderAppShell, shellWithNonce } from './helpers/appShell.ts'
 import {
   MAINTENANCE_HEADER,
   maintenanceRefusal,
   maintenanceRefusalMessage
 } from './helpers/maintenance.ts'
 import {
+  isLocalRedirectPath,
   isPageUrl,
   originOf,
   RESERVED_ROOT_FILES,
   splitLocalePath,
   stripPageExtension
 } from './helpers/common.ts'
-import { corsOrigin, parseCspDirectives } from './helpers/security.ts'
+import { corsOrigin, privateCacheControl } from './helpers/security.ts'
 
 const nanoid = customAlphabet('1234567890abcdef', 10)
 
@@ -71,6 +72,7 @@ const SERVER_ROUTE_SEGMENTS = new Set([
   '_assets',
   '_blocks',
   '_collab',
+  '_csp',
   '_files',
   '_icons',
   '_mcp',
@@ -101,6 +103,32 @@ function isServerUrl(urlPath: string): boolean {
     return segments[3] === 'avatar'
   }
   return SERVER_ROUTE_SEGMENTS.has(segments[1] ?? '')
+}
+
+/** The session cookie's name. */
+const SESSION_COOKIE = 'wikiSession'
+
+/**
+ * The URLs served without the session: the same bytes for everyone, cached hard, and read by nothing
+ * that asks who the requester is — the frontend's build, the icons, the compiled blocks, a site's
+ * logo, favicon and login background, and the two root files no maintenance mode refuses.
+ *
+ * Not for the cost alone, though it is most of what a page load asks for and the session is a row
+ * read and written per request. These are exactly the responses a shared cache stores, and a session
+ * cookie travelling with one is handed to everyone the cache answers after (see
+ * `privateCacheControl`). Kept out of the session entirely, they never carry one in the first place.
+ *
+ * Nothing on this list may read the session: it sees a requester with none. `sitemap.xml` is absent
+ * for that reason — a restricted site's maintenance hook decides from the session whether to answer it.
+ */
+const SESSIONLESS_ROUTE_SEGMENTS = new Set(['_assets', '_blocks', '_icons', '_site'])
+const SESSIONLESS_ROOT_FILES = new Set(['/favicon.ico', '/robots.txt'])
+
+function isSessionlessUrl(urlPath: string): boolean {
+  return (
+    SESSIONLESS_ROOT_FILES.has(urlPath) ||
+    SESSIONLESS_ROUTE_SEGMENTS.has(urlPath.split('/')[1] ?? '')
+  )
 }
 
 if (!semver.satisfies(process.version, '>=26')) {
@@ -387,15 +415,16 @@ async function initHTTPServer() {
 
   // -> Every setting below comes from the admin area's security view, and every one of them is read
   //    once, here, so a change takes effect on the next restart. Not every setting in that view is:
-  //    `trustProxy` above and `forceAssetDownload` and the rate limit elsewhere are read per request,
-  //    which is why the view marks the restart on the individual options rather than on the page.
+  //    `trustProxy` above, `forceAssetDownload` and the rate limit elsewhere, and the CSP and framing
+  //    settings below are read per request, which is why the view marks the restart on the
+  //    individual options rather than on the page.
   const security = WIKI.config.security
 
   app.register(fastifyHelmet, {
-    contentSecurityPolicy:
-      security.enforceCsp && security.cspDirectives
-        ? { directives: parseCspDirectives(security.cspDirectives), useDefaults: false }
-        : false,
+    // -> Both sent per response instead, from the settings as they are now: the app shell's by its
+    //    route, every other response's by the hook below. See `security.documentPolicy`
+    contentSecurityPolicy: false,
+    xFrameOptions: false,
     strictTransportSecurity:
       security.enforceHsts && security.hstsDuration > 0
         ? {
@@ -403,11 +432,30 @@ async function initHTTPServer() {
             includeSubDomains: true
           }
         : false,
-    // -> Helmet's own default is `sameorigin`, which is also what this setting turned off means
-    xFrameOptions: { action: security.disallowIframe ? 'deny' : 'sameorigin' },
     referrerPolicy: security.enforceSameOriginReferrerPolicy
       ? { policy: 'same-origin' }
       : { policy: 'no-referrer' }
+  })
+
+  /*
+    The framing setting on every response but the app shell's document, which sets its own
+    (`security.documentPolicy`): `X-Frame-Options` everywhere, as helmet sent it before the setting
+    could name origins, and `frame-ancestors` on HTML for a list of origins. See
+    `security.responseFramingHeaders`.
+  */
+  app.addHook('onSend', async (_req, reply, payload) => {
+    const type = reply.getHeader('content-type')
+    const policy = reply.getHeader('content-security-policy')
+    const headers = WIKI.models.security.responseFramingHeaders(
+      typeof type === 'string' ? type : '',
+      typeof policy === 'string' ? policy : null
+    )
+    for (const [name, value] of Object.entries(headers)) {
+      if (name === 'Content-Security-Policy' || !reply.hasHeader(name)) {
+        reply.header(name, value)
+      }
+    }
+    return payload
   })
 
   app.register(fastifyCors, {
@@ -445,9 +493,22 @@ async function initHTTPServer() {
     secret: WIKI.config.auth.secret,
     hook: 'onRequest'
   })
+
+  // -> Between the cookie and session plugins: with its cookie gone, the session plugin finds a
+  //    requester with no session, reads no row, saves nothing and sets no cookie. See
+  //    `isSessionlessUrl`. It only ever takes a session away, never lends one
+  app.addHook('onRequest', async (req) => {
+    if (
+      req.cookies[SESSION_COOKIE] !== undefined &&
+      isSessionlessUrl(req.raw.url!.split('?')[0]!)
+    ) {
+      delete req.cookies[SESSION_COOKIE]
+    }
+  })
+
   app.register(fastifySession, {
     secret: WIKI.config.auth.secret,
-    cookieName: 'wikiSession',
+    cookieName: SESSION_COOKIE,
     cookie: {
       httpOnly: true,
       maxAge: SESSION_MAX_AGE_DAYS * 24 * 60 * 60 * 1000,
@@ -504,6 +565,21 @@ async function initHTTPServer() {
         }
       }
     }
+  })
+
+  /*
+    Nothing that sets a cookie may be stored by a shared cache — see `privateCacheControl`. The
+    session plugin re-issues its cookie on every response to a request that brought one (`rolling`),
+    so this is most responses to a signed-in browser, redirects included.
+
+    After the session plugin, since `addHook` keeps registration order and its `onSend` is what sets
+    the session cookie; a route's own cookies and `Cache-Control` are set by its handler, earlier still.
+  */
+  app.addHook('onSend', async (_req, reply, payload) => {
+    if (reply.hasHeader('set-cookie')) {
+      reply.header('Cache-Control', privateCacheControl(reply.getHeader('cache-control')))
+    }
+    return payload
   })
 
   // ----------------------------------------
@@ -806,6 +882,19 @@ async function initHTTPServer() {
   app.addHook('onRequest', (req, reply, done) => {
     const [urlPath, urlQuery] = req.raw.url!.split('?')
     const withQuery = (newPath: string) => (urlQuery ? `${newPath}?${urlQuery}` : newPath)
+    /*
+      Every target below is cut from the path the client asked for, so it is only ever as local as
+      that path: `//evil.example/` trimmed of its slash is `//evil.example`, which a browser follows
+      to another site. A target that is not a path on this wiki is not redirected to at all -- the
+      request goes on as it came, and is answered as the path it is.
+    */
+    const redirectTo = (target: string, code: 301 | 302) => {
+      if (!isLocalRedirectPath(target)) {
+        return false
+      }
+      reply.redirect(target, code)
+      return true
+    }
 
     const trimmed = urlPath!.length > 1 && urlPath!.endsWith('/') ? urlPath!.slice(0, -1) : urlPath!
 
@@ -823,8 +912,9 @@ async function initHTTPServer() {
         //
         //    Not a 301: which extensions resolve this way is a setting, and a browser that cached a
         //    permanent redirect would go on applying it after an administrator had changed it
-        reply.redirect(withQuery(withoutExtension), 302)
-        return
+        if (redirectTo(withQuery(withoutExtension), 302)) {
+          return
+        }
       }
 
       /*
@@ -840,14 +930,14 @@ async function initHTTPServer() {
         const prefixes = WIKI.models.locales.urlPrefixesFor(siteLocales.active)
         if (!splitLocalePath(trimmed, prefixes)) {
           const primary = WIKI.models.locales.shortCodeFor(siteLocales.primary)
-          reply.redirect(withQuery(`/${primary}${trimmed === '/' ? '' : trimmed}`), 302)
-          return
+          if (redirectTo(withQuery(`/${primary}${trimmed === '/' ? '' : trimmed}`), 302)) {
+            return
+          }
         }
       }
     }
 
-    if (trimmed !== urlPath) {
-      reply.redirect(withQuery(trimmed), 301)
+    if (trimmed !== urlPath && redirectTo(withQuery(trimmed), 301)) {
       return
     }
 
@@ -888,6 +978,7 @@ async function initHTTPServer() {
   app.register(import('./api/index.ts'), { prefix: '/_api' })
   app.register(import('./controllers/blocks.ts'), { prefix: '/_blocks' })
   app.register(import('./controllers/collab.ts'), { prefix: '/_collab' })
+  app.register(import('./controllers/csp.ts'), { prefix: '/_csp' })
   app.register(import('./controllers/files.ts'), { prefix: '/_files' })
   app.register(import('./controllers/site.ts'), { prefix: '/_site' })
   app.register(import('./controllers/icons.ts'), { prefix: '/_icons' })
@@ -976,17 +1067,27 @@ async function initHTTPServer() {
       WIKI.logger.warn(`Cannot look up a hyphenated page for ${urlPath}: ${err.message}`)
     }
 
+    // -> The Content-Security-Policy and framing headers, and the nonce this document's scripts carry
+    const policy = await WIKI.models.security.documentPolicy(siteId)
+    shell = shellWithNonce(shell, policy.nonce)
+
     let doc = { html: shell, status: 200, robots: null as string | null }
     try {
-      doc = await renderAppShell(req, siteId, shell)
+      doc = await renderAppShell(req, siteId, shell, policy.nonce)
     } catch (err: any) {
       WIKI.logger.warn(
         `Cannot describe ${urlPath} for a client that will not render it: ${err.message}`
       )
     }
+    // -> No site answers to this hostname, and no catch-all either: the app shows as much
+    //    (`UnknownSitePage.vue`), and the status says it to whatever is not running the app
+    if (!siteId) {
+      doc.status = 404
+    }
     if (doc.robots) {
       reply.header('X-Robots-Tag', doc.robots)
     }
+    reply.headers(policy.headers)
     return reply
       .code(doc.status)
       .header('Cache-Control', 'no-store')

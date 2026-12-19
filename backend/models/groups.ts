@@ -1,4 +1,5 @@
 import { v4 as uuid } from 'uuid'
+import { isEqual } from 'es-toolkit/predicate'
 import { and, count, eq, ilike, inArray, ne, or, sql } from 'drizzle-orm'
 import {
   authentication as authenticationTable,
@@ -162,6 +163,60 @@ export function isElevated(permissions: readonly string[]): boolean {
   return permissions.some((permission) =>
     (ELEVATED_PERMISSIONS as readonly string[]).includes(permission)
   )
+}
+
+/**
+ * Whether two global permission lists grant the same thing, compared as sets in both directions.
+ *
+ * Every "did the list change?" question about a group goes through this, because the cheaper test --
+ * equal length and every entry of one found in the other -- is only half of it: it held
+ * `['read:users', 'read:users']` and `['read:users', 'manage:system']` to be the same list, which
+ * let a caller who may not change a group's permissions add any of them.
+ */
+export function samePermissions(a: readonly string[], b: readonly string[]): boolean {
+  const left = new Set(a)
+  const right = new Set(b)
+  return left.size === right.size && [...left].every((permission) => right.has(permission))
+}
+
+/**
+ * A rule spelled the way it is stored: its path as the page paths it is compared against are
+ * (`normalizeRulePath`), its tags trimmed, lowercased, de-duplicated, blanks dropped.
+ */
+function normalizeRule(rule: GroupRule): GroupRule {
+  return {
+    ...rule,
+    path: normalizeRulePath(rule.match, rule.path),
+    tags: [...new Set((rule.tags ?? []).map((tag) => tag.trim().toLowerCase()).filter(Boolean))]
+  }
+}
+
+/**
+ * Whether two lists of page rules say the same thing once both are spelled the way they are stored.
+ *
+ * What lets a client that sends the whole group back -- as the group editor does on every save --
+ * be told apart from one that rewrote the rules, on a group whose rules the caller may not change.
+ * Order counts, since it is the order the editor shows them in.
+ */
+export function sameRules(a: readonly GroupRule[], b: readonly GroupRule[]): boolean {
+  // -> Field by field rather than whole: the API answers a rule through its schema, which drops any
+  //    key it does not declare, so what a client sends back holds only these
+  const spelled = (rules: readonly GroupRule[]) =>
+    rules.map((rule) => {
+      const normalized = normalizeRule(rule)
+      return {
+        id: normalized.id,
+        name: normalized.name,
+        roles: normalized.roles,
+        match: normalized.match,
+        mode: normalized.mode,
+        path: normalized.path,
+        tags: normalized.tags,
+        locales: normalized.locales ?? [],
+        sites: normalized.sites ?? []
+      }
+    })
+  return isEqual(spelled(a), spelled(b))
 }
 
 /** How a rule addresses pages: `TAG` and `TAGALL` read `tags`, everything else reads `path`. */
@@ -422,8 +477,17 @@ class Groups {
    * one filter at a time. `/_files/` serves those images by a rule of its own.
    *
    * @param permission A single page permission, e.g. `read:pages` or `read:history`
+   * @param options.retaggedTo Ask about the page as it would be with these tags instead of its own —
+   *   what a retag asks of the page as the tags leave it. Not the same as putting them on `page`: a
+   *   feedback board's front page is otherwise always ruled by the tags the board list holds for it
+   *   (see `feedback.ruleRefFor`)
    */
-  checkAccess(actor: AccessActor, permission: string, page: RulePageRef): boolean {
+  checkAccess(
+    actor: AccessActor,
+    permission: string,
+    page: RulePageRef,
+    options: { retaggedTo?: string[] } = {}
+  ): boolean {
     if (!LOCALE_PERMISSIONS.includes(permission) && isNoteImagesPath(page.path)) {
       return false
     }
@@ -441,7 +505,7 @@ class Groups {
       so that the page view, search, the tree, the sitemap, MCP and comments cannot disagree about an
       idea.
     */
-    const ref = WIKI.models.feedback.ruleRefFor(page)
+    const ref = WIKI.models.feedback.ruleRefFor(page, options.retaggedTo)
     const rule = resolvePageRule(this.rulesForGroups(actor.groupIds), permission, ref)
     return rule ? rule.mode !== 'DENY' : false
   }
@@ -776,6 +840,10 @@ class Groups {
       .set({
         ...this.clampGuestPatch(id, this.normalizeRulePatch(patch)),
         ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
+        // -> A set, stored as one: a permission named twice grants nothing more than once
+        ...(patch.permissions !== undefined
+          ? { permissions: [...new Set(patch.permissions)] }
+          : {}),
         updatedAt: sql`now()`
       })
       .where(eq(groupsTable.id, id))
@@ -783,10 +851,7 @@ class Groups {
 
     if (patch.permissions && previous.length > 0) {
       const before = (previous[0]!.permissions ?? []) as string[]
-      const unchanged =
-        before.length === patch.permissions.length &&
-        before.every((permission) => patch.permissions!.includes(permission))
-      if (!unchanged) {
+      if (!samePermissions(before, patch.permissions)) {
         await WIKI.models.sessions.refreshAccess(await this.memberIds(id), req)
       }
     }
@@ -803,8 +868,7 @@ class Groups {
   }
 
   /**
-   * Tidy the rules being saved: each path spelled as the page paths it is compared against are
-   * (`normalizeRulePath`), and the tags trimmed, lowercased, de-duplicated, blanks dropped.
+   * Tidy the rules being saved, each spelled as `normalizeRule` stores it.
    *
    * Done on the way in rather than at match time so that the stored rule says exactly what it
    * matches. `ruleTags` lowercases anyway — a rule written through the API keeps working either
@@ -821,11 +885,7 @@ class Groups {
     }
     return {
       ...patch,
-      rules: patch.rules.map((rule) => ({
-        ...rule,
-        path: normalizeRulePath(rule.match, rule.path),
-        tags: [...new Set((rule.tags ?? []).map((tag) => tag.trim().toLowerCase()).filter(Boolean))]
-      }))
+      rules: patch.rules.map(normalizeRule)
     }
   }
 
@@ -1115,6 +1175,23 @@ class Groups {
       .innerJoin(groupsTable, eq(groupsTable.id, userGroups.groupId))
       .where(eq(userGroups.userId, userId))
     return rows.some((row) => ((row.permissions ?? []) as string[]).includes(SYSTEM_PERMISSION))
+  }
+
+  /**
+   * Which of `ELEVATED_PERMISSIONS` a user holds through their groups — empty for an account that
+   * administers nothing.
+   *
+   * Membership rather than the session's own list, for the same reason as
+   * `userHoldsSystemPermission`: the question is asked about somebody who is not the caller.
+   */
+  async userElevatedPermissions(userId: string): Promise<string[]> {
+    const rows = await WIKI.db
+      .select({ permissions: groupsTable.permissions })
+      .from(userGroups)
+      .innerJoin(groupsTable, eq(groupsTable.id, userGroups.groupId))
+      .where(eq(userGroups.userId, userId))
+    const held = new Set(rows.flatMap((row) => (row.permissions ?? []) as string[]))
+    return ELEVATED_PERMISSIONS.filter((permission) => held.has(permission))
   }
 }
 

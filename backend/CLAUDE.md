@@ -149,6 +149,14 @@ Conventions established during the conversion, worth following in new code:
   check in a route-level `preParsing` hook, as the asset upload and avatar routes do. That hook runs
   on the query string BEFORE schema validation, so it has to cope with a missing or malformed value
   rather than trust the schema.
+- **A response that sets a cookie is never publicly cacheable.** The session cookie is re-issued on
+  every response to a request that brought one, and a shared cache storing it would hand one reader's
+  session to everyone after. An `onSend` hook in `index.ts` rewrites `Cache-Control` on any response
+  carrying `Set-Cookie` (`privateCacheControl` in `helpers/security.ts`), so a route may say `public`
+  without checking. The static and public-asset paths (`isSessionlessUrl`: `/_assets`, `/_blocks`,
+  `/_icons`, `/_site`, `/favicon.ico`, `/robots.txt`) are served WITHOUT the session, so they keep
+  their caching and cost no session row — which means nothing under them may read the session, and a
+  route added there sees every requester as a guest.
 - **A route a personal access token may call declares `config.scope`** — see
   [Personal access tokens](../.claude/rules/personal-access-tokens.md). Leave it off an admin route or a credential
   route, which is what keeps tokens out of them.
@@ -178,6 +186,13 @@ Conventions established during the conversion, worth following in new code:
   skip this: the secret still ends up in a browser, a cache and a screen share. Both module-prop
   surfaces do it — storage targets (`api/storage.ts`) and authentication strategies
   (`withoutSecrets` in `api/authentication.ts`) — so a new one is expected to as well.
+- **The mask keeps a secret only for the destination it was entered for.** A prop that decides
+  where a credential is sent declares `credentialScope: true`, and changing it drops the stored
+  secrets rather than keeping them — otherwise a delegated administrator who was never shown a
+  password re-points the module at their own server and is sent it. Storage enforces it (see
+  [Storage targets](../.claude/rules/storage.md)); authentication strategies take `manage:system`,
+  which can already grant itself everything, so they do not. A new module-prop surface open to a
+  delegable permission has to.
 - **Dates use the native `Temporal` API.** `Temporal` is a global in Node 26 and is typed by the TS 7
   lib, so it needs no import. Four things to know:
   - `Temporal.Instant` accepts **exact time units only** — `add({ days: 1 })` throws. Since these are

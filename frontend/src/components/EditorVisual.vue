@@ -31,6 +31,11 @@
             t('editor.markup.insertTabset')
           }}</w-tooltip>
         </w-btn>
+        <w-btn icon="mdi:view-week" padding="sm sm" flat @click="insertColumns">
+          <w-tooltip anchor="center right" self="center left">{{
+            t('editor.markup.insertColumns')
+          }}</w-tooltip>
+        </w-btn>
         <w-btn icon="mdi:toy-brick-plus" padding="sm sm" flat @click="insertBlock">
           <w-tooltip anchor="center right" self="center left">{{
             t('editor.markup.insertBlock')
@@ -381,6 +386,26 @@
                 <w-tooltip anchor="top middle" self="bottom middle">{{ t(item.label) }}</w-tooltip>
               </w-btn>
               <w-separator vertical inset />
+              <!--
+                The classes the content stylesheet gives a table, the same menu as the table editor
+                overlay's Styling one: independent switches, and a menu that stays open for all of them.
+              -->
+              <w-btn dense flat padding="xs" icon="mdi:palette">
+                <w-menu anchor="bottom left" self="top left">
+                  <div class="flex flex-col gap-3 p-4">
+                    <w-checkbox
+                      v-for="option of TABLE_STYLE_CLASSES"
+                      :key="option.value"
+                      :model-value="active.tableClasses"
+                      :val="option.value"
+                      :label="t(option.label)"
+                      @update:model-value="applyTableClasses" />
+                  </div>
+                </w-menu>
+                <w-tooltip anchor="top middle" self="bottom middle">{{
+                  t('editor.tableEditor.styling')
+                }}</w-tooltip>
+              </w-btn>
               <w-btn dense flat padding="xs" icon="mdi:dots-horizontal">
                 <w-menu auto-close anchor="bottom left" self="top left">
                   <w-list dense padding>
@@ -500,11 +525,14 @@ import 'prosemirror-gapcursor/style/gapcursor.css'
 import { createVisualEditor } from '@/editor/visual'
 import { readFencedBody, writeFencedBody } from '@/editor/visual/blockBody'
 import {
+  insertColumns as insertColumnsCommand,
   insertDefinitionList as insertDefinitionListCommand,
   insertNode,
   findTable,
   insertTable as insertTableCommand,
   listKind,
+  setTableClasses,
+  tableClasses,
   markActive,
   nodeActive,
   toggleAlert,
@@ -516,6 +544,7 @@ import { applyImageEdit, applyImageSrc, findImage, imageClasses } from '@/editor
 import { applyLink, removeLink } from '@/editor/visual/links'
 import { chooseSlashItem, highlightSlashItem } from '@/editor/visual/slash'
 import { ALERT_KINDS, schema } from '@/editor/visual/schema'
+import { TABLE_STYLE_CLASSES } from '@/helpers/markdownTable'
 
 import { lift, setBlockType, toggleMark, wrapIn } from 'prosemirror-commands'
 import { liftListItem, sinkListItem } from 'prosemirror-schema-list'
@@ -586,7 +615,9 @@ const active = reactive({
   blockquote: false,
   alert: '',
   list: '',
-  table: false
+  table: false,
+  /** The classes on the table the caret is in, for the table bar's Styling menu. */
+  tableClasses: []
 })
 
 const headingIcons = [
@@ -745,6 +776,19 @@ const tableMoreActions = tableActions
 
 const tableBar = reactive({ shown: false, top: 0, left: 0 })
 
+/*
+  A tick in the table bar's Styling menu, which hands back the table's whole class list with one class
+  added or taken out -- hand-written classes the menu has no box for included, so they stay. Not through
+  `run`: that puts the focus back in the document, and the menu stays open for the next tick, so the
+  focus belongs in the menu until it closes.
+*/
+function applyTableClasses(classes) {
+  if (!editor) {
+    return
+  }
+  setTableClasses(classes)(editor.view.state, editor.view.dispatch)
+}
+
 /**
  * Put the table bar over the top-left corner of the table the caret is in, or take it away.
  *
@@ -884,6 +928,15 @@ function slashItems() {
       keywords: ['hr', 'divider', 'line', 'separator', 'rule'],
       run: insertHorizontalBar
     },
+    // -> Ahead of Table, whose keywords include `columns` too: `/columns` should pick this
+    {
+      key: 'columns',
+      icon: 'mdi:view-column-outline',
+      title: t('editor.visual.slash.columns'),
+      description: t('editor.visual.slash.columnsHint'),
+      keywords: ['columns', 'layout', 'side by side', 'split'],
+      run: insertColumns
+    },
     {
       key: 'table',
       icon: 'mdi:table-large-plus',
@@ -961,6 +1014,7 @@ function refreshActive() {
   active.blockquote = nodeActive(state, schema.nodes.blockquote)
   active.list = listKind(state)
   active.table = nodeActive(state, schema.nodes.table)
+  active.tableClasses = tableClasses(state)
   placeTableBar()
 
   const { $from } = state.selection
@@ -1244,6 +1298,10 @@ function insertCodeBlock(language) {
 
 function insertTable() {
   run(insertTableCommand(3, 3))
+}
+
+function insertColumns() {
+  run(insertColumnsCommand(2))
 }
 
 function insertHorizontalBar() {

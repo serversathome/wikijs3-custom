@@ -40,17 +40,24 @@ function fenceFor(node) {
 function blockDepth(node) {
   let deepest = 0
   node.forEach((child) => {
-    const own = child.type.name === 'block_component' || child.type.name === 'block_container'
+    const own = FENCED_NODES.has(child.type.name)
     const inner = blockDepth(child) + (own ? 1 : 0)
     deepest = Math.max(deepest, inner)
   })
   return deepest
 }
 
+/** The nodes written as MDC blocks, each of which needs a deeper fence round it. */
+const FENCED_NODES = new Set(['block_component', 'block_container', 'columns', 'column'])
+
 /** A block's props as MDC writes them, `{a="b"}`, or nothing when it has none. */
 function blockAttrSuffix(node) {
-  const attrs = node.attrs.blockAttrs ?? {}
-  const written = Object.entries(attrs)
+  return mdcPropsSuffix(node.attrs.blockAttrs)
+}
+
+/** Props as MDC writes them, `{a="b"}`, or nothing when there are none. */
+function mdcPropsSuffix(attrs) {
+  const written = Object.entries(attrs ?? {})
     .filter(([, value]) => value !== null && value !== undefined && value !== '')
     // -> A double quote would close the attribute and MDC has no escape for it, exactly as
     //    `helpers/blocks.js` writes them
@@ -238,6 +245,17 @@ function alignmentRow(table, map) {
   return `| ${delimiters.join(' | ')} |`
 }
 
+/*
+  An INLINE node writes through `state.text(…, false)`, never `state.write()`.
+
+  prosemirror-markdown (1.14 on) gathers a textblock's inline content in a buffer and writes it out
+  as a whole at the end, closing the block before it and putting a quote's or list's prefix on each
+  of its lines then. `write()` does both of those itself, on the spot -- so from inside an inline node
+  it put the previous block's blank line, or a `> `, in the middle of the paragraph:
+  `Para.\n\nText :smile: more` came back as `Para.Text \n\n:smile: more`, the words before an emoji,
+  image or inline block joined onto the paragraph above (requarks/wiki#8400). `text()` with escaping
+  off only appends to the buffer.
+*/
 const nodes = {
   paragraph(state, node) {
     state.renderInline(node)
@@ -378,6 +396,47 @@ const nodes = {
     state.closeBlock(node)
   },
 
+  /*
+    A page in columns -- see `renderers/modules/markdown-it-columns.js`.
+
+    Fence lines that meet are written on consecutive lines -- `:::columns` straight into the first
+    `::column`, one column's `::` straight into the next one's opening, the last into `:::` -- but a
+    column's CONTENT is set apart from its fences by a blank line either side. MDC reads the block the
+    same either way. Anywhere that does not know MDC -- GitHub showing a synced repository -- fence
+    lines that touch only run on into each other, while a fence touching the content would run on into
+    the column's first paragraph and become part of it.
+  */
+  columns(state, node) {
+    const fence = fenceFor(node)
+    state.write(`${fence}columns${mdcPropsSuffix(node.attrs.blockAttrs)}`)
+    state.ensureNewLine()
+    state.renderContent(node)
+    state.write(fence)
+    state.closeBlock(node)
+  },
+
+  /*
+    Ends on its fence with no `closeBlock`, which is what would put a blank line after it: the next
+    thing written is the next column's opening, or the set's own fence.
+  */
+  column(state, node) {
+    const fence = fenceFor(node)
+    // -> `align` first, where an author writes it; the rest after
+    const props = { align: node.attrs.align, ...node.attrs.blockAttrs }
+    state.write(`${fence}column${mdcPropsSuffix(props)}`)
+    // -> An empty column is its two fences, rather than two blank lines between them
+    const only = node.childCount === 1 ? node.firstChild : null
+    const empty = only?.type.name === 'paragraph' && only.content.size === 0 && !only.attrs.mdAttrs
+    if (empty) {
+      state.ensureNewLine()
+    } else {
+      state.closeBlock(node)
+      state.renderContent(node)
+    }
+    state.write(fence)
+    state.ensureNewLine()
+  },
+
   block_component(state, node) {
     const fence = fenceFor(node)
     state.write(blockOpening(node, fence))
@@ -423,8 +482,9 @@ const nodes = {
       node.attrs.width || node.attrs.height
         ? ` =${node.attrs.width ?? ''}x${node.attrs.height ?? ''}`
         : ''
-    state.write(
-      `![${state.esc(node.attrs.alt || '')}](${src}${title}${size})${writeMdAttrs(node.attrs.mdAttrs)}`
+    state.text(
+      `![${state.esc(node.attrs.alt || '')}](${src}${title}${size})${writeMdAttrs(node.attrs.mdAttrs)}`,
+      false
     )
   },
 
@@ -444,7 +504,7 @@ const nodes = {
   hard_break(state, node, parent, index) {
     const { markup } = node.attrs
     if (markup === 'html') {
-      state.write(node.attrs.source)
+      state.text(node.attrs.source, false)
       return
     }
     for (let i = index + 1; i < parent.childCount; i++) {
@@ -452,9 +512,9 @@ const nodes = {
         if (state.options.inTableCell) {
           const { allowHTML, lineBreaks } = state.options.site
           const drawn = markup === 'hard' || lineBreaks
-          state.write(drawn && allowHTML ? '<br>' : ' ')
+          state.text(drawn && allowHTML ? '<br>' : ' ', false)
         } else {
-          state.write(markup === 'soft' ? '\n' : '\\\n')
+          state.text(markup === 'soft' ? '\n' : '\\\n', false)
         }
         return
       }
@@ -462,25 +522,26 @@ const nodes = {
   },
 
   emoji(state, node) {
-    state.write(`:${node.attrs.shortcode}:`)
+    state.text(`:${node.attrs.shortcode}:`, false)
   },
 
   icon(state, node) {
-    state.write(`:${node.attrs.reference}:`)
+    state.text(`:${node.attrs.reference}:`, false)
   },
 
   footnote_ref(state, node) {
-    state.write(`[^${node.attrs.label}]`)
+    state.text(`[^${node.attrs.label}]`, false)
   },
 
   raw_inline(state, node) {
-    state.write(node.attrs.source)
+    state.text(node.attrs.source, false)
   },
 
   // -> `:block-color[#ff6600]{…}`, the value escaped the way the picker writes one
   inline_block(state, node) {
-    state.write(
-      `:block-${node.attrs.name}[${inlineMarkdownValue(node.attrs.value)}]${blockAttrSuffix(node)}`
+    state.text(
+      `:block-${node.attrs.name}[${inlineMarkdownValue(node.attrs.value)}]${blockAttrSuffix(node)}`,
+      false
     )
   },
 

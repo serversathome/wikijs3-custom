@@ -387,6 +387,11 @@ export async function registerSchemas(app: FastifyInstance): Promise<void> {
             description:
               'Show an "In this folder" section at the top of the sidebar of a page that has a folder of pages at its own path, listing the pages in that folder the reader may open.'
           },
+          truncateItems: {
+            type: 'boolean',
+            description:
+              'Draw every item of a sidebar menu on a single line, cutting a label too long for it short with an ellipsis. Off, a long label wraps onto as many lines as it needs.'
+          },
           includeStorageOperations: {
             type: 'boolean',
             description:
@@ -580,6 +585,11 @@ export async function registerSchemas(app: FastifyInstance): Promise<void> {
             type: 'boolean',
             description:
               "Underline every link in page content for every reader of the site, regardless of what each reader's own Underline Links setting says."
+          },
+          collapseHeaderOnScroll: {
+            type: 'boolean',
+            description:
+              "Collapse the breadcrumbs and shrink the page header while scrolling down a page on a desktop, for every reader of the site, regardless of what each reader's own Collapse Header on Scroll setting says. On a phone or a tablet the header always collapses."
           },
           baseFont: {
             type: 'string'
