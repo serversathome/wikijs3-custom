@@ -76,7 +76,7 @@ import { useI18n } from 'vue-i18n'
 import { dialogComponentEmits, useDialogComponent } from '@/composables/dialog'
 import { notify } from '@/composables/notify'
 import { computed, onMounted, reactive } from 'vue'
-import semverGte from 'semver/functions/gte'
+import { isVersionAtLeast } from '@/helpers/forkVersion' // FORK: version card
 
 import { useAdminStore } from '@/stores/admin'
 import { useUserStore } from '@/stores/user'
@@ -109,7 +109,7 @@ const state = reactive({
 })
 
 // -> The same comparison as the admin dashboard's version card (`versionStatus` in the admin store)
-const isLatest = computed(() => semverGte(state.current, state.latest))
+const isLatest = computed(() => isVersionAtLeast(state.current, state.latest))
 
 // METHODS
 

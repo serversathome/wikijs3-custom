@@ -679,6 +679,16 @@ const versionCard = computed(() => {
         pending: false,
         isOutdated: true
       }
+    // FORK: the running version is known even before anything has been checked
+    case 'unchecked':
+      return {
+        icon: '/_assets/icons/fluent-refresh.svg',
+        status: t('admin.dashboard.versionNotChecked'),
+        version: adminStore.info.currentVersion,
+        latestVersion: null,
+        pending: true,
+        isOutdated: false
+      }
     default:
       return {
         icon: '/_assets/icons/fluent-refresh.svg',

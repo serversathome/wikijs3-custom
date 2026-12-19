@@ -2,7 +2,8 @@ import { defineStore } from 'pinia'
 
 import { sortBy } from 'es-toolkit/array'
 import { cloneDeep } from 'es-toolkit/object'
-import semverGte from 'semver/functions/gte'
+
+import { isVersionAtLeast } from '@/helpers/forkVersion' // FORK: version card
 
 import { useSiteStore } from './site'
 
@@ -49,15 +50,19 @@ export const useAdminStore = defineStore('admin', {
      * claimed before the server has answered.
      */
     versionStatus: (state) => {
-      if (
-        !state.info.currentVersion ||
-        !state.info.latestVersion ||
-        state.info.currentVersion === 'n/a' ||
-        state.info.latestVersion === 'n/a'
-      ) {
+      if (!state.info.currentVersion || state.info.currentVersion === 'n/a') {
         return 'pending'
       }
-      return semverGte(state.info.currentVersion, state.info.latestVersion) ? 'latest' : 'outdated'
+      // FORK: the latest version is only known once `checkVersion` has run (nightly, or from the
+      //       Check button), so an instance younger than a day has none -- say so and still show the
+      //       running version, rather than "Checking version..." with nothing checking.
+      if (!state.info.latestVersion || state.info.latestVersion === 'n/a') {
+        return 'unchecked'
+      }
+      // FORK: release numbers only, so a `-fork.N` build is not older than its own upstream release
+      return isVersionAtLeast(state.info.currentVersion, state.info.latestVersion)
+        ? 'latest'
+        : 'outdated'
     },
     isVersionLatest() {
       return this.versionStatus === 'latest'

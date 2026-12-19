@@ -478,6 +478,7 @@
   "admin.dashboard.title": "Dashboard",
   "admin.dashboard.users": "Users",
   "admin.dashboard.versionChecking": "Checking version...",
+  "admin.dashboard.versionNotChecked": "Not checked yet",
   "admin.dashboard.versionUpToDate": "Up to date!",
   "admin.dashboard.versionUpdateAvailable": "Update available",
   "admin.dashboard.wildcardHostname": "Site {sites} is using the fallback wildcard hostname, which is not secure. | Sites {sites} are using the fallback wildcard hostname, which is not secure.",
