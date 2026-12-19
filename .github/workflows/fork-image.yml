@@ -71,6 +71,9 @@ jobs:
           fi
           echo "REL_VERSION=${REL_VERSION}" >> $GITHUB_ENV
           echo "PREV_TAG=${PREV_TAG}" >> $GITHUB_ENV
+          # -> strenv() reads the environment, and $GITHUB_ENV only reaches later steps: without the
+          #    export, yq wrote "" and every image reported a blank version
+          export REL_VERSION
           yq -iP '.version = strenv(REL_VERSION)' backend/package.json -o json
           yq -iP '.version = strenv(REL_VERSION)' frontend/package.json -o json
 
