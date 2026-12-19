@@ -2,7 +2,8 @@ import { defineStore } from 'pinia'
 
 import { sortBy } from 'es-toolkit/array'
 import { cloneDeep } from 'es-toolkit/object'
-import semverGte from 'semver/functions/gte'
+
+import { isVersionAtLeast } from '@/helpers/forkVersion' // FORK: version card
 
 import { useSiteStore } from './site'
 
@@ -12,11 +13,11 @@ export const useAdminStore = defineStore('admin', {
     info: {
       currentVersion: 'n/a',
       latestVersion: 'n/a',
-      activeWorkers: 0,
       assetsSize: 0,
       assetsTotal: 0,
       commentsTotal: 0,
       groupsTotal: 0,
+      liveNotesTotal: 0,
       instancesTotal: 0,
       pagesTotal: 0,
       tagsTotal: 0,
@@ -49,15 +50,19 @@ export const useAdminStore = defineStore('admin', {
      * claimed before the server has answered.
      */
     versionStatus: (state) => {
-      if (
-        !state.info.currentVersion ||
-        !state.info.latestVersion ||
-        state.info.currentVersion === 'n/a' ||
-        state.info.latestVersion === 'n/a'
-      ) {
+      if (!state.info.currentVersion || state.info.currentVersion === 'n/a') {
         return 'pending'
       }
-      return semverGte(state.info.currentVersion, state.info.latestVersion) ? 'latest' : 'outdated'
+      // FORK: the latest version is only known once `checkVersion` has run (nightly, or from the
+      //       Check button), so an instance younger than a day has none -- say so and still show the
+      //       running version, rather than "Checking version..." with nothing checking.
+      if (!state.info.latestVersion || state.info.latestVersion === 'n/a') {
+        return 'unchecked'
+      }
+      // FORK: release numbers only, so a `-fork.N` build is not older than its own upstream release
+      return isVersionAtLeast(state.info.currentVersion, state.info.latestVersion)
+        ? 'latest'
+        : 'outdated'
     },
     isVersionLatest() {
       return this.versionStatus === 'latest'
@@ -84,12 +89,12 @@ export const useAdminStore = defineStore('admin', {
     async fetchInfo() {
       const resp = await API_CLIENT.get('system/info').json()
       this.info.pagesTotal = resp?.pagesTotal ?? 0
-      this.info.activeWorkers = resp?.activeWorkers ?? 0
       this.info.assetsSize = resp?.assetsSize ?? 0
       this.info.assetsTotal = resp?.assetsTotal ?? 0
       this.info.commentsTotal = resp?.commentsTotal ?? 0
       this.info.groupsTotal = resp?.groupsTotal ?? 0
       this.info.instancesTotal = resp?.instancesTotal ?? 0
+      this.info.liveNotesTotal = resp?.liveNotesTotal ?? 0
       this.info.tagsTotal = resp?.tagsTotal ?? 0
       this.info.usersTotal = resp?.usersTotal ?? 0
       this.info.webhooksTotal = resp?.webhooksTotal ?? 0

@@ -1,7 +1,7 @@
 # Fork changes
 
 This repository is [Wiki.js 3](https://github.com/requarks/wiki) (imported from upstream tag
-`3.0.2`, history intact; last merged up to `3.8.1`) with the additions below. Upstream's 3.x
+`3.0.2`, history intact; last merged up to `3.10.2`) with the additions below. Upstream's 3.x
 releases are tagged on its `scarlett` branch; add it as the `upstream` remote
 (`git remote add upstream https://github.com/requarks/wiki.git`) and merge new release tags from it. Fork code is marked `FORK:` in comments so a merge conflict is easy to place, and
 new code lives in files of its own wherever it can, so upstream files gain only a few lines.
@@ -42,6 +42,24 @@ Upstream files touched, one `apprise.emit()` each: `api/comments.ts`, `api/feedb
 `api/approvals.ts` (submit, approve, decline), `models/users.ts` (`createUser`). Plus registrations
 in `models/index.ts` and `api/index.ts`, strings in `backend/locales/en.json`, the card in
 `frontend/src/pages/AdminNotifications.vue`, and `apprise` in the Dockerfile's package list.
+
+## Version card
+
+The admin dashboard's **Wiki.js version** card shows the running version even before the latest
+release has been looked up ("Not checked yet"). Upstream shows "Checking version..." with no number
+until the nightly `checkVersion` job or the **Check** button has run.
+
+It also compares release numbers only. Fork builds are versioned `<upstream tag>-fork.<n>`, which
+semver ranks below the upstream release itself, so `3.10.2-fork.1` would otherwise report 3.10.2 as
+an update.
+
+| File | What |
+| --- | --- |
+| `frontend/src/helpers/forkVersion.js` | `isVersionAtLeast()`, the comparison without the `-fork.N` suffix |
+
+Upstream files touched: `frontend/src/stores/admin.js` (`versionStatus`),
+`frontend/src/pages/AdminDashboard.vue` (the `unchecked` case), `frontend/src/components/CheckUpdateDialog.vue`
+(the comparison), and `admin.dashboard.versionNotChecked` in `backend/locales/en.json`.
 
 ## Upstream updates
 

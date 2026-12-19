@@ -55,14 +55,20 @@ export function retagRefusal(
   if (tags === undefined || sameTags(tags, target.tags ?? [])) {
     return null
   }
-  const retagged = { siteId: target.siteId, path: target.path, locale: target.locale, tags }
+  /*
+    Asked as the page with the new tags rather than as a reference carrying them: anything at or
+    under a feedback board is ruled by the tags the board list holds for the board, so a reference
+    with the new tags on it would be answered with the old ones when the page IS a board — and a
+    board's tags rule every idea in it (`feedback.ruleRefFor`).
+  */
+  const retagged = { retaggedTo: tags }
   /*
     Assigning and unassigning tags is a permission of its own, and it is asked of the page on both
     sides of the change the way the move route asks about both locations: a rule may address pages by
     tag, so taking the tag that carries the rule off a page is as much a retagging as putting one on.
     Whoever may edit a page is not therefore whoever may decide which set of rules it falls under.
   */
-  if (!mayOnPage(req, 'write:tags', target) || !mayOnPage(req, 'write:tags', retagged)) {
+  if (!mayOnPage(req, 'write:tags', target) || !mayOnPage(req, 'write:tags', target, retagged)) {
     return 'You are not allowed to change the tags on this page.'
   }
   /*
@@ -71,7 +77,7 @@ export function retagRefusal(
     branch they could not have created a page in — and this is the tag half of the check the move
     route makes.
   */
-  if (!mayOnPage(req, 'write:pages', retagged)) {
+  if (!mayOnPage(req, 'write:pages', target, retagged)) {
     return 'You are not allowed to give this page those tags.'
   }
   return null
@@ -168,8 +174,18 @@ export function unlockedFor(req: FastifyRequest, page: RulePageRef & { id: strin
  * a different question from the one the route-level `config.permissions` hook answers — and the only
  * correct one for anything page-scoped. `helpers/pageRules.ts` sets out how a rule is chosen.
  */
-export function mayOnPage(req: FastifyRequest, permission: string, page: RulePageRef): boolean {
-  return WIKI.models.groups.checkAccess(WIKI.models.groups.actorForRequest(req), permission, page)
+export function mayOnPage(
+  req: FastifyRequest,
+  permission: string,
+  page: RulePageRef,
+  options?: { retaggedTo?: string[] }
+): boolean {
+  return WIKI.models.groups.checkAccess(
+    WIKI.models.groups.actorForRequest(req),
+    permission,
+    page,
+    options
+  )
 }
 
 /**
@@ -1534,7 +1550,7 @@ async function routes(app: FastifyInstance) {
       schema: {
         summary: 'Update a page',
         description:
-          'Accepts any subset of the fields. Sending `render` replaces the stored HTML, its table of contents and its search text; sending `content` without it leaves the previous render in place, which is what a source-only edit means.',
+          'Accepts any subset of the fields. Sending `render` replaces the stored HTML, its table of contents and its search text; sending `content` without it leaves the previous render in place, which is what a source-only edit means — less any `<iframe>` or `<style>` the caller may not embed in this page.',
         tags: ['Pages'],
         params: pageIdParam,
         body: { $ref: 'PageInput#' },
@@ -2278,6 +2294,11 @@ async function routes(app: FastifyInstance) {
         req.params.siteId,
         req.params.pageId
       )
+      /*
+        No password check, and none is missing. `delete:pages` is edit-level access to a page, like
+        `write:pages` and `manage:pages`: its holder may see the body and the password regardless of
+        what the page is protected with, so the restored page is answered whole, unlocked.
+      */
       if (
         !deletion ||
         !mayRecoverPage(req, req.params.siteId, {
@@ -2687,7 +2708,7 @@ async function routes(app: FastifyInstance) {
       schema: {
         summary: 'List the pages linking to a page',
         description:
-          "Every page of this instance whose content, redirection target or sidebar relations point at this one, with the href each of them wrote.\n\nAnswers 404 where the site has `features.backlinks` off, which is the switch under General → Features. A page that has turned its own Links tab off with `allowBacklinks` still answers here — that flag hides the tab, and what it hides is not a secret.\n\nFiltered by what the caller may read, one page at a time: a backlink names a page, its title and where it sits, so listing one the caller has no `read:pages` rule for would hand them the existence of a page they cannot open. A link written on another SITE of this instance is included, since a move here breaks it just the same.\n\nNote that links pointing at a page's OLD path are not listed here — after a move they address a path this page no longer has, which is what makes them findable as the links that move broke.",
+          "Every page of this instance whose content, redirection target or sidebar relations point at this one, with the href each of them wrote.\n\nAnswers 404 where the site has `features.backlinks` off, which is the switch under General → Features. A page that has turned its own Links tab off with `allowBacklinks` still answers here — that flag hides the tab, and what it hides is not a secret.\n\nFiltered by what the caller may read, one page at a time: a backlink names a page, its title and where it sits, so listing one the caller has no `read:pages` rule for would hand them the existence of a page they cannot open. A link written on another SITE of this instance is included, since a move here breaks it just the same. A link written on a password-protected page is left out until this session has unlocked that page (`POST …/unlock`), unless the caller may edit it: it comes out of the body the password withholds.\n\nNote that links pointing at a page's OLD path are not listed here — after a move they address a path this page no longer has, which is what makes them findable as the links that move broke.",
         tags: ['Pages'],
         params: pageIdParam,
         response: {
@@ -2710,13 +2731,7 @@ async function routes(app: FastifyInstance) {
                 },
                 url: {
                   type: 'string',
-                  description: 'Where that page is, as a path on its own site.'
-                },
-                hostname: {
-                  type: 'string',
-                  nullable: true,
-                  description:
-                    'The host its site answers on, for a page on another site of this instance. Null when it is on the site being read, or on the catch-all site.'
+                  description: 'Where that page is, as a path on this site.'
                 },
                 href: {
                   type: 'string',
@@ -2765,7 +2780,12 @@ async function routes(app: FastifyInstance) {
             tags: link.tags
           }
           return (
-            (link.isLive || (unpublished && unpublished(ref))) && mayOnPage(req, 'read:pages', ref)
+            (link.isLive || (unpublished && unpublished(ref))) &&
+            mayOnPage(req, 'read:pages', ref) &&
+            // -> The other end of the check above: a link written on a password-protected page comes
+            //    out of its body or its relations, which the password withholds, so it is not read
+            //    from this end either until the linking page is unlocked
+            (!link.hasPassword || unlockedFor(req, { ...ref, id: link.pageId }))
           )
         })
         .map((link) => ({
@@ -2777,7 +2797,6 @@ async function routes(app: FastifyInstance) {
           description: link.description ?? '',
           icon: link.icon ?? '',
           url: link.url,
-          hostname: link.hostname,
           href: link.href,
           kind: link.kind
         }))
@@ -2871,6 +2890,122 @@ async function routes(app: FastifyInstance) {
           exists: visible
         }
       })
+    }
+  )
+
+  /**
+   * LIST BROKEN LINKS
+   *
+   * The red links of every page on a site that the caller may edit, for the Tools overlay's broken
+   * link finder. A repair is an edit, so the pages are the ones the caller could make it on.
+   */
+  app.get<{ Params: { siteId: string } }>(
+    '/sites/:siteId/pages/brokenLinks',
+    {
+      config: {
+        scope: 'pages'
+      },
+      /*
+        No route-level `permissions`: `write:pages` ON EACH PAGE decides whether it is listed, checked
+        below one page at a time.
+      */
+      schema: {
+        summary: 'List the broken links on the pages the caller may edit',
+        description:
+          "Every link on this site's pages that points at no page at all — what a page draws as a red link — grouped by the page it is written on, and only for pages the caller holds `write:pages` on. A page that is not live is listed under the page view's rule: to a signed-in requester (or a personal access token) and never to a request acting as no user.\n\nA link is broken here exactly when it carries the broken-link class in the page's own render, so nothing is told that the render does not already say. Links leaving the wiki and links to uploaded files are not resolved and are never listed.",
+        tags: ['Pages'],
+        params: siteIdParam,
+        response: {
+          200: {
+            description: 'Pages with broken links, by locale and path',
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                id: { type: 'string', format: 'uuid' },
+                locale: { type: 'string' },
+                path: { type: 'string' },
+                title: { type: 'string' },
+                icon: {
+                  type: 'string',
+                  description:
+                    "The page's own icon as an Iconify reference, or empty where it has none."
+                },
+                editor: { type: 'string' },
+                url: {
+                  type: 'string',
+                  description: 'Where the page is, as a path on this site.'
+                },
+                links: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      href: {
+                        type: 'string',
+                        description: 'The link as the page writes it, which is what a repair edits.'
+                      },
+                      kind: {
+                        type: 'string',
+                        description:
+                          'How the link addresses its target: by path, by alias or by id.'
+                      },
+                      targetSiteId: { type: 'string', format: 'uuid' },
+                      targetLocale: { type: 'string', nullable: true },
+                      targetPath: { type: 'string', nullable: true }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    async (req) => {
+      const siteId = req.params.siteId
+      // -> Settled without a query for whoever may edit nothing here, which is most readers
+      if (
+        !WIKI.models.groups.grantsAnywhere(
+          WIKI.models.groups.actorForRequest(req),
+          'write:pages',
+          siteId
+        )
+      ) {
+        return []
+      }
+
+      const unpublished = unpublishedFor(req)
+      const pages = new Map<string, any>()
+      for (const link of await WIKI.models.pageLinks.brokenOnSite(siteId)) {
+        let page = pages.get(link.pageId)
+        if (page === undefined) {
+          const ref = { siteId, locale: link.locale, path: link.path, tags: link.tags }
+          const listed =
+            (link.isLive || (unpublished && unpublished(ref))) && mayOnPage(req, 'write:pages', ref)
+          page = listed
+            ? {
+                id: link.pageId,
+                locale: link.locale,
+                path: link.path,
+                title: link.title,
+                icon: link.icon ?? '',
+                editor: link.editor,
+                url: WIKI.models.pages.urlFor(siteId, link.locale, link.path),
+                links: []
+              }
+            : null
+          pages.set(link.pageId, page)
+        }
+        page?.links.push({
+          href: link.href,
+          kind: link.kind,
+          targetSiteId: link.targetSiteId,
+          targetLocale: link.targetLocale,
+          targetPath: link.targetPath
+        })
+      }
+      return [...pages.values()].filter(Boolean)
     }
   )
 

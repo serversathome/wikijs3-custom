@@ -545,12 +545,20 @@ const overlays = {
     loader: () => import('../components/ImportHedgedocOverlay.vue'),
     loadingComponent: LoadingGeneric
   }),
+  ImportMediawikiOverlay: defineAsyncComponent({
+    loader: () => import('../components/ImportMediawikiOverlay.vue'),
+    loadingComponent: LoadingGeneric
+  }),
   ImportWikijs2Overlay: defineAsyncComponent({
     loader: () => import('../components/ImportWikijs2Overlay.vue'),
     loadingComponent: LoadingGeneric
   }),
   ImportXwikiOverlay: defineAsyncComponent({
     loader: () => import('../components/ImportXwikiOverlay.vue'),
+    loadingComponent: LoadingGeneric
+  }),
+  LiveNoteSpamReviewOverlay: defineAsyncComponent({
+    loader: () => import('../components/LiveNoteSpamReviewOverlay.vue'),
     loadingComponent: LoadingGeneric
   }),
   // -> The same editor a page opens from its sidebar, keyed as the page view keys it

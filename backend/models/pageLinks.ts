@@ -1,4 +1,5 @@
-import { and, eq, inArray, ne, or, sql } from 'drizzle-orm'
+import { and, eq, inArray, isNull, ne, or, sql } from 'drizzle-orm'
+import { alias } from 'drizzle-orm/pg-core'
 import { pageLinks as pageLinksTable, pages as pagesTable } from '../db/schema.ts'
 import { liveCondition } from '../helpers/publishing.ts'
 import { linksFromRender, markBrokenLinks, resolveLink } from '../helpers/pageLinks.ts'
@@ -70,14 +71,13 @@ export interface Backlink {
   tags: string[]
   /** Whether the linking page is live, which decides who may be told it exists — see `helpers/publishing.ts`. */
   isLive: boolean
-  /** Where that page is, as a path on ITS OWN site — locale prefix included only where that site
-      brackets its URLs by one. */
-  url: string
   /**
-   * The host that site answers on, so a reader looking at one site can still follow a link back to a
-   * page on another. Null for the catch-all site, which has no host of its own to name.
+   * Whether the linking page is password protected. Its links come out of its body and its relations,
+   * both of which the password withholds, so a reader who has not unlocked it is not told about them.
    */
-  hostname: string | null
+  hasPassword: boolean
+  /** Where that page is — locale prefix included only where the site brackets its URLs by one. */
+  url: string
 }
 
 /** A link on a page, and whether anything is actually at the other end. */
@@ -95,6 +95,24 @@ export interface OutboundLink extends PageLinkRow {
   targetPageTags: string[] | null
   /** Whether the resolved page is live. False for a red link, which has no page to be live. */
   targetIsLive: boolean
+}
+
+/** A link that points at no page, with the page it is written on — `brokenOnSite`. */
+export interface BrokenLink {
+  pageId: string
+  locale: string
+  path: string
+  title: string
+  icon: string | null
+  editor: string
+  tags: string[]
+  /** Whether the page the link is written on is live, which decides who may be told it exists. */
+  isLive: boolean
+  href: string
+  kind: PageLinkKind
+  targetSiteId: string
+  targetLocale: string | null
+  targetPath: string | null
 }
 
 /**
@@ -288,7 +306,7 @@ class PageLinks {
    * works the answer out from the table as it now stands, so a move can simply hand over both the
    * path it left and the one it arrived at.
    *
-   * @param siteId The site the changed pages are on. Referrers may be on any site of the instance.
+   * @param siteId The site the changed pages are on, and so the site of every page linking to them.
    * @param exceptPageId A page to leave out — the one being saved, which has just checked itself.
    */
   async refreshLinksTo(
@@ -423,7 +441,8 @@ class PageLinks {
    *
    * Nothing here filters by what the caller may read: a backlink names a page, and which of them this
    * reader is allowed to know about is a page rule the route resolves — see `api/pages.ts`. That
-   * includes whether the linking page is live, which `isLive` is here for.
+   * includes whether the linking page is live, which `isLive` is here for, and whether its password
+   * has been entered, which `hasPassword` is here for.
    */
   async backlinksFor(
     target: LinkTarget,
@@ -453,7 +472,11 @@ class PageLinks {
         description: pagesTable.description,
         icon: pagesTable.icon,
         tags: pagesTable.tags,
-        isLive: sql<boolean>`${liveCondition(pagesTable)}`.mapWith(Boolean)
+        isLive: sql<boolean>`${liveCondition(pagesTable)}`.mapWith(Boolean),
+        hasPassword:
+          sql<boolean>`${pagesTable.password} IS NOT NULL AND ${pagesTable.password} <> ''`.mapWith(
+            Boolean
+          )
       })
       .from(pageLinksTable)
       .innerJoin(pagesTable, eq(pagesTable.id, pageLinksTable.pageId))
@@ -470,15 +493,68 @@ class PageLinks {
     return rows.map((row: any) => ({
       ...row,
       tags: row.tags ?? [],
-      // -> A backlink may be written on another site of this instance, and a bare path would resolve
-      //    against the host the reader is already on. Same pair as `getRecentlyEdited`, for the same
-      //    reason: `*` is the catch-all rather than a host, and a link to it is wherever you are
-      url: WIKI.models.pages.urlFor(row.siteId, row.locale, row.path),
-      hostname:
-        WIKI.sites[row.siteId]?.hostname && WIKI.sites[row.siteId].hostname !== '*'
-          ? WIKI.sites[row.siteId].hostname
-          : null
+      url: WIKI.models.pages.urlFor(row.siteId, row.locale, row.path)
     })) as Backlink[]
+  }
+
+  /**
+   * Every link on a site's pages that points at no page at all, with the page it is written on.
+   *
+   * The site-wide form of the red-link question `outboundFor` answers for one page, and the same
+   * join: a link is broken when nothing is at the other end of it, and the three page kinds are the
+   * only ones that can be (an asset is recorded but never resolved). The links may point anywhere on
+   * the instance; it is the pages they are WRITTEN on that are held to the site.
+   *
+   * Nothing here asks who may see a row: which of these pages the caller may know about, and edit,
+   * is a page rule the route resolves. That is what `tags` and `isLive` are here for.
+   */
+  async brokenOnSite(siteId: string): Promise<BrokenLink[]> {
+    const target = alias(pagesTable, 'brokenLinkTarget')
+    const rows = await WIKI.db
+      .select({
+        pageId: pagesTable.id,
+        locale: pagesTable.locale,
+        path: pagesTable.path,
+        title: pagesTable.title,
+        icon: pagesTable.icon,
+        editor: pagesTable.editor,
+        tags: pagesTable.tags,
+        isLive: sql<boolean>`${liveCondition(pagesTable)}`.mapWith(Boolean),
+        href: pageLinksTable.href,
+        kind: pageLinksTable.kind,
+        targetSiteId: pageLinksTable.targetSiteId,
+        targetLocale: pageLinksTable.targetLocale,
+        targetPath: pageLinksTable.targetPath
+      })
+      .from(pageLinksTable)
+      .innerJoin(pagesTable, eq(pagesTable.id, pageLinksTable.pageId))
+      .leftJoin(
+        target,
+        or(
+          and(
+            eq(pageLinksTable.kind, 'page'),
+            eq(target.siteId, pageLinksTable.targetSiteId),
+            eq(target.locale, pageLinksTable.targetLocale),
+            eq(target.path, pageLinksTable.targetPath)
+          ),
+          and(
+            eq(pageLinksTable.kind, 'pageId'),
+            eq(target.siteId, pageLinksTable.targetSiteId),
+            sql`${target.id}::text = ${pageLinksTable.targetRef}`
+          ),
+          and(
+            eq(pageLinksTable.kind, 'alias'),
+            eq(target.siteId, pageLinksTable.targetSiteId),
+            eq(target.alias, pageLinksTable.targetRef)
+          )
+        )
+      )
+      .where(
+        and(eq(pagesTable.siteId, siteId), ne(pageLinksTable.kind, 'asset'), isNull(target.id))
+      )
+      .orderBy(pagesTable.locale, pagesTable.path, pageLinksTable.href)
+
+    return rows.map((row: any) => ({ ...row, tags: row.tags ?? [] })) as BrokenLink[]
   }
 
   /**
@@ -519,8 +595,11 @@ class PageLinks {
             eq(pagesTable.locale, pageLinksTable.targetLocale),
             eq(pagesTable.path, pageLinksTable.targetPath)
           ),
+          // -> On the site too, as `/i/` is served: an id that belongs to another site's page lands
+          //    nowhere, and saying otherwise would tell the reader that page exists
           and(
             eq(pageLinksTable.kind, 'pageId'),
+            eq(pagesTable.siteId, pageLinksTable.targetSiteId),
             sql`${pagesTable.id}::text = ${pageLinksTable.targetRef}`
           ),
           and(

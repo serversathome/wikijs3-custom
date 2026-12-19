@@ -8,6 +8,7 @@ import { authentication } from './authentication.ts'
 import { blocks } from './blocks.ts'
 import { blogs } from './blogs.ts'
 import { comments } from './comments.ts'
+import { cspReports } from './cspReports.ts'
 import { contentFixes } from './contentFixes.ts'
 import { extensions } from './extensions.ts'
 import { feedback } from './feedback.ts'
@@ -21,6 +22,7 @@ import { hedgedocImporter } from './importHedgedoc.ts'
 import { confluenceImporter } from './importConfluence.ts'
 import { dokuwikiImporter } from './importDokuwiki.ts'
 import { xwikiImporter } from './importXwiki.ts'
+import { mediawikiImporter } from './importMediawiki.ts'
 import { jobs } from './jobs.ts'
 import { liveNotes } from './liveNotes.ts'
 import { locales } from './locales.ts'
@@ -44,6 +46,7 @@ import { passkeys } from './passkeys.ts'
 import { personalTokens } from './personalTokens.ts'
 import { rateLimits } from './rateLimits.ts'
 import { rendering } from './rendering.ts'
+import { samlAssertions } from './samlAssertions.ts'
 import { scim } from './scim.ts'
 import { search } from './search.ts'
 import { security } from './security.ts'
@@ -66,6 +69,7 @@ export default {
   blocks,
   blogs,
   comments,
+  cspReports,
   contentFixes,
   extensions,
   feedback,
@@ -79,6 +83,7 @@ export default {
   confluenceImporter,
   dokuwikiImporter,
   xwikiImporter,
+  mediawikiImporter,
   jobs,
   liveNotes,
   locales,
@@ -102,6 +107,7 @@ export default {
   personalTokens,
   rateLimits,
   rendering,
+  samlAssertions,
   scim,
   search,
   security,

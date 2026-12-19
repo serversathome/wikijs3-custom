@@ -74,7 +74,8 @@ class Settings {
           allowPasskeys: true,
           passkeyRpId: '',
           allowProfileEditing: true,
-          allowPersonalTokens: true
+          allowPersonalTokens: true,
+          clearCredentialsOnProviderLink: false
         }
       },
       {
@@ -168,13 +169,12 @@ class Settings {
         value: {
           corsConfig: '',
           corsMode: 'OFF',
-          cspDirectives: '',
-          disallowIframe: true,
+          csp: { mode: 'OFF', directives: {} },
           disallowOpenRedirect: true,
-          enforceCsp: false,
           enforceHsts: false,
           enforceSameOriginReferrerPolicy: true,
           forceAssetDownload: true,
+          framing: { mode: 'NONE', origins: [] },
           hstsDuration: 0,
           trustProxy: false,
           uploadMaxFileSize: 10485760,

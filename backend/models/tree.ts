@@ -12,10 +12,12 @@ import {
   generateHash,
   generatePathHash,
   isValidPathSegment,
+  MAX_PAGE_PATH_LENGTH,
   MAX_PATH_SEGMENT_BYTES,
   normalizeFolderPath,
   normalizeNewPagePath,
   normalizePagePath,
+  pathLength,
   refuseNoteImagesPath,
   treeLabelSql
 } from '../helpers/common.ts'
@@ -151,6 +153,8 @@ export interface DeletedEntry {
 
 /** An entry under a folder, as `getBranch` describes it for a permission check. */
 export interface BranchEntry {
+  /** The tree row's id, which for a page is the page's own. */
+  id: string
   type: TreeItemType
   /** Slash-separated path of the entry itself, from the site root. */
   path: string
@@ -159,6 +163,8 @@ export interface BranchEntry {
   tags: string[]
   /** Whether a page is live. Always false for a folder or an asset. */
   isLive: boolean
+  /** Whether a page is password protected. Always false for a folder or an asset. */
+  hasPassword: boolean
 }
 
 /** A raw `tree` row, as the model passes it around internally. */
@@ -225,6 +231,36 @@ function automatedFolder(row: {
     path: decodeTreePath(childPathOf(row)),
     title: row.title
   }
+}
+
+/**
+ * Queue the `folder:*` webhooks for a folder, called from the same places the navigation automations
+ * are told about it — so every way a folder comes, moves or goes is covered, the folders created on
+ * the way to a deeper one and the ones the empty-folder cleanup takes included.
+ *
+ * Paths are slash-separated with no leading slash, as a page's are. The title is metadata, as a page's
+ * is, so a webhook that does not ask for metadata does not get it.
+ *
+ * @param previous Where the folder was and what it was called, for `folder:rename`
+ */
+async function emitFolderHook(
+  event: 'folder:create' | 'folder:rename' | 'folder:delete',
+  siteId: string,
+  row: Parameters<typeof automatedFolder>[0],
+  previous?: { locale: string; path: string; title: string }
+): Promise<void> {
+  const folder = automatedFolder(row)
+  await WIKI.models.hooks.emit(event, {
+    id: folder.id,
+    siteId,
+    locale: folder.locale,
+    path: folder.path,
+    ...(previous && { previousLocale: previous.locale, previousPath: previous.path }),
+    metadata: {
+      title: folder.title,
+      ...(previous && { previousTitle: previous.title })
+    }
+  })
 }
 
 /**
@@ -791,13 +827,15 @@ class Tree {
   }): Promise<BranchEntry[]> {
     const rows = await WIKI.db
       .select({
+        id: treeTable.id,
         type: treeTable.type,
         folderPath: treeTable.folderPath,
         fileName: treeTable.fileName,
         locale: treeTable.locale,
         tags: treeTable.tags,
         // -> Null for anything but a page, which has no `pages` row to join
-        isLive: sql<boolean>`coalesce(${liveCondition(pagesTable)}, false)`.mapWith(Boolean)
+        isLive: sql<boolean>`coalesce(${liveCondition(pagesTable)}, false)`.mapWith(Boolean),
+        hasPassword: sql<boolean>`coalesce(${pagesTable.password} <> '', false)`.mapWith(Boolean)
       })
       .from(treeTable)
       .leftJoin(pagesTable, eq(pagesTable.id, treeTable.id))
@@ -811,11 +849,13 @@ class Tree {
     return rows.map((row) => {
       const parent = decodeTreePath(row.folderPath)
       return {
+        id: row.id,
         type: row.type,
         path: parent ? `${parent}/${row.fileName}` : row.fileName,
         locale: row.locale,
         tags: row.tags ?? [],
-        isLive: row.type === 'page' && row.isLive
+        isLive: row.type === 'page' && row.isLive,
+        hasPassword: row.type === 'page' && row.hasPassword
       }
     })
   }
@@ -1155,6 +1195,7 @@ class Tree {
         // -> A folder made along the way is as much a new folder as the one asked for, and each is
         //    seen before the next one down, whose parent menu it may have just become
         await WIKI.models.navigationAutomation.folderCreated(siteId, automatedFolder(created.row))
+        await emitFolderHook('folder:create', siteId, created.row)
       }
     }
 
@@ -1186,6 +1227,7 @@ class Tree {
 
     await this.countTowardsFolderAt(siteId, effectiveLocale, path, 1)
     await WIKI.models.navigationAutomation.folderCreated(siteId, automatedFolder(inserted.row))
+    await emitFolderHook('folder:create', siteId, inserted.row)
 
     WIKI.logger.debug(`Created folder ${inserted.row.id} successfully.`)
     // -> Read back, since an automation giving it a menu has set its navigation mode since
@@ -1272,6 +1314,41 @@ class Tree {
   }
 
   /**
+   * Refuse to put a folder somewhere its pages would not fit: a page path is at most
+   * `MAX_PAGE_PATH_LENGTH` characters, and renaming, moving or copying a folder rewrites the path of
+   * every page under it. Asked of the longest of those pages, before anything is written — the rows
+   * are rewritten in steps, and one refused by the column halfway through would leave the tree and the
+   * pages disagreeing about where the folder is.
+   *
+   * @param folderPath Where the folder would be, as a slash-separated path ending in its own name.
+   */
+  async assertPagePathsFit(folder: TreeRow, folderPath: string): Promise<void> {
+    const [row] = await WIKI.db
+      .select({ longest: sql<number | null>`max(char_length(${pagesTable.path}))`.mapWith(Number) })
+      .from(treeTable)
+      .innerJoin(pagesTable, eq(pagesTable.id, treeTable.id))
+      .where(
+        and(
+          eq(treeTable.siteId, folder.siteId),
+          eq(treeTable.locale, folder.locale),
+          eq(treeTable.type, 'page'),
+          sql`${treeTable.folderPath} <@ ${childPathOf(folder)}::ltree`
+        )
+      )
+    if (!row?.longest) {
+      return
+    }
+    const longest =
+      row.longest - pathLength(decodeTreePath(childPathOf(folder))) + pathLength(folderPath)
+    if (longest > MAX_PAGE_PATH_LENGTH) {
+      throw new CustomError(
+        'pagePathTooLong',
+        `A page in this folder would have a path ${longest} characters long there, and a page path may be at most ${MAX_PAGE_PATH_LENGTH}. Choose a shorter name, or a folder higher up.`
+      )
+    }
+  }
+
+  /**
    * Change a folder's title alone. Nothing moves, so nothing is checked here: the caller has already
    * validated the title and decided the folder may be retitled.
    *
@@ -1331,11 +1408,25 @@ class Tree {
     }
 
     if (name === folder.fileName) {
-      return this.retitleFolder(folder, title)
+      const retitled = await this.retitleFolder(folder, title)
+      // -> Here rather than in `retitleFolder`, which an import also calls to name a folder it has
+      //    just created: what a subscriber is told about there is the folder being created
+      if (title !== folder.title) {
+        await emitFolderHook('folder:rename', folder.siteId, retitled, {
+          locale: folder.locale,
+          path: decodeTreePath(childPathOf(folder)),
+          title: folder.title
+        })
+      }
+      return retitled
     }
 
     // -> Only now: a change of title alone moves nothing, and is allowed over a locked page
     await this.assertNoLockedPages(folder)
+    await this.assertPagePathsFit(
+      folder,
+      [decodeTreePath(folder.folderPath), name].filter(Boolean).join('/')
+    )
 
     // -> As on the way in: a page may share the name, an asset may not
     const existing = await WIKI.db
@@ -1516,6 +1607,11 @@ class Tree {
       automatedFolder(updated[0]!),
       folder.title
     )
+    await emitFolderHook('folder:rename', folder.siteId, updated[0]!, {
+      locale: folder.locale,
+      path: decodeTreePath(oldPath),
+      title: folder.title
+    })
 
     // -> A feedback board under it has moved with it, and page access is resolved against where
     //    each board is (`models/feedback.ts`)
@@ -1589,11 +1685,10 @@ class Tree {
       )
     }
     // -> Into a board is `createFolder`'s refusal below; this is the copy arriving AS a board's folder
-    WIKI.models.feedback.refuseAsBoardFolder(
-      siteId,
-      destinationLocale,
-      [requested, folderNameFrom(pathName)].filter(Boolean).join('/')
-    )
+    const copyFolderPath = [requested, folderNameFrom(pathName)].filter(Boolean).join('/')
+    WIKI.models.feedback.refuseAsBoardFolder(siteId, destinationLocale, copyFolderPath)
+    // -> Here rather than at the first page that does not fit: half a copy is worse than none
+    await this.assertPagePathsFit(source, copyFolderPath)
 
     /*
       Read before the copy starts, and in one go: the walk below creates folders as it goes, and a
@@ -1719,7 +1814,6 @@ class Tree {
             locale: destinationLocale,
             folderPath: parentPath,
             fileName: entry.fileName,
-            mimeType: content.mimeType,
             data: content.data,
             authorId: actor.id
           })
@@ -1845,6 +1939,8 @@ class Tree {
 
     // -> Before the destination is resolved as well, which may create folders on the way
     await this.assertNoLockedPages(folder)
+    // -> Before the destination's folders are created below, which a refusal would leave behind
+    await this.assertPagePathsFit(folder, [requested, folder.fileName].filter(Boolean).join('/'))
 
     const parent = requested
       ? await this.getFolder({
@@ -2065,6 +2161,12 @@ class Tree {
       locale: folder.locale,
       path: decodeTreePath(oldPath)
     })
+    // -> A move is a rename as far as a subscriber is concerned, as `page:rename` is for a page
+    await emitFolderHook('folder:rename', siteId, updated[0]!, {
+      locale: folder.locale,
+      path: decodeTreePath(oldPath),
+      title: folder.title
+    })
 
     // -> As for a rename: any board under it is somewhere else now
     await WIKI.models.feedback.reloadBoardsEverywhere()
@@ -2200,6 +2302,9 @@ class Tree {
     // -> Any of them may have owned a sidebar menu keyed by its own id, the folder included
     await WIKI.models.navigation.deleteNavForEntries([...deleted.map((n) => n.id), folder.id])
     await WIKI.models.navigationAutomation.folderDeleted(folder.siteId, automatedFolder(folder))
+    // -> One for the folder, none for the folders under it: the pages and files under it are each
+    //    announced as they are cleaned up, and a folder is only ever a place they sat
+    await emitFolderHook('folder:delete', folder.siteId, folder)
 
     await this.countTowardsFolderAt(folder.siteId, folder.locale, folder.folderPath ?? '', -1)
 
@@ -2328,6 +2433,7 @@ class Tree {
     // -> And any may be opened by a menu item in the menu above it, as when deleted one at a time
     for (const row of deletedFolders) {
       await WIKI.models.navigationAutomation.folderDeleted(row.siteId, automatedFolder(row))
+      await emitFolderHook('folder:delete', row.siteId, row)
     }
 
     WIKI.logger.debug(`Deleted ${deletedIds.length} empty folder(s).`)

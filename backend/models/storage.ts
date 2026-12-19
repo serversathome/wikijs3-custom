@@ -7,11 +7,14 @@ import { isEqual } from 'es-toolkit/predicate'
 import {
   CustomError,
   dataPathRoot,
+  dataPathSegments,
+  INTERNAL_DATA_DIRS,
   isSensitiveMask,
-  isWithinDataPath,
+  modulePropApplies,
   parseModuleProps,
   resolveLocalPath
 } from '../helpers/common.ts'
+import { gitRemoteKind, isValidBranchName } from '../helpers/git.ts'
 import {
   sites as sitesTable,
   storage as storageTable,
@@ -37,6 +40,12 @@ const importSource = new AsyncLocalStorage<string>()
 
 /** The batch the changes being made belong to. See `Storage.inBatch`. */
 const batchScope = new AsyncLocalStorage<string>()
+
+/** Whether absolute path `inner` is `outer` or somewhere below it. */
+function isSameOrInside(inner: string, outer: string): boolean {
+  const relative = path.relative(outer, inner)
+  return relative.length < 1 || (!relative.startsWith('..') && !path.isAbsolute(relative))
+}
 
 /**
  * The first half of every per-target advisory lock (`exclusivelyFor`), the target's id hashed being
@@ -313,6 +322,13 @@ export interface StorageTarget {
    * thing that writes it. Not part of `StorageTargetInput`: it is observed, not configured.
    */
   state: StorageTargetState
+}
+
+/** A folder on this server that one storage target is configured to use. See `Storage.localRoots`. */
+export interface StorageLocalRoot {
+  targetId: string
+  /** Absolute */
+  path: string
 }
 
 /** The shape a target is written with. Every field is optional, i.e. it doubles as a patch. */
@@ -878,7 +894,18 @@ class Storage {
    * A sensitive prop that comes back as the mask is left alone for the same reason — that is the
    * value the client was handed in place of the secret, so sending it back says "unchanged" and
    * storing it would overwrite the credential with a row of dots. An empty string is not the mask
-   * and does clear it, which is how an administrator moves a target onto the machine's own identity.
+   * and does clear it.
+   *
+   * **Except where the target is being pointed somewhere else.** A stored secret is kept only for the
+   * destination it was entered for: when the patch changes a `credentialScope` prop (git's
+   * Repository URI, an SFTP host or port, an S3 endpoint), every sensitive prop it does not
+   * set again — sent back as the mask or left out — is dropped rather than kept. Otherwise whoever
+   * holds `manage:storage` could re-point a target an administrator set up at a server of their own,
+   * leave the password as the mask, and have the next sync hand it over: a git remote asks for basic
+   * auth and is sent the token, an SSH server is sent the password. `validateConfig` refuses such a
+   * patch while the secret is in use, so in practice what is dropped here is a secret the target's
+   * other settings no longer show (a password left behind on a target switched to SSH keys), which
+   * would otherwise be carried to the new destination and switched back on there.
    */
   buildConfig(
     moduleKey: string,
@@ -886,41 +913,128 @@ class Storage {
     existing: Record<string, any> = {}
   ): Record<string, any> {
     const props = this.getDefinition(moduleKey)?.props ?? {}
+    const rescoped = this.changedCredentialScope(props, incoming, existing).length > 0
     const config: Record<string, any> = {}
     for (const [key, prop] of Object.entries(props)) {
       const current = existing[key] !== undefined ? existing[key] : prop.default
-      const keep =
-        prop.readOnly || incoming[key] === undefined || isSensitiveMask(prop, incoming[key])
-      config[key] = keep ? current : incoming[key]
+      if (prop.readOnly) {
+        config[key] = current
+      } else if (incoming[key] === undefined || isSensitiveMask(prop, incoming[key])) {
+        config[key] = prop.sensitive && rescoped ? prop.default : current
+      } else {
+        config[key] = incoming[key]
+      }
     }
     return config
   }
 
   /**
-   * Whether this caller may set a path prop to this value.
+   * The `credentialScope` props a patch changes: those that say what the target's credentials are
+   * presented to. Compared with the stored value as written, so a URL respelled counts as changed —
+   * the cost of that is a password typed again, and the cost of a lenient comparison would be
+   * deciding which two spellings reach the same server.
+   */
+  changedCredentialScope(
+    props: Record<string, ModuleProp>,
+    incoming: Record<string, any>,
+    existing: Record<string, any>
+  ): ModuleProp[] {
+    return Object.entries(props)
+      .filter(([key, prop]) => {
+        if (!prop.credentialScope || prop.readOnly || incoming[key] === undefined) {
+          return false
+        }
+        const current = existing[key] !== undefined ? existing[key] : prop.default
+        return incoming[key] !== current
+      })
+      .map(([, prop]) => prop)
+  }
+
+  /**
+   * Why a folder a target writes into (a `data` path prop) may not be this one, or null when it may.
+   * The rules that hold regardless of what any other target is configured with, so they are what the
+   * modules check again before they use a folder (`resolveRoot`): the setting allowing a folder
+   * outside the data directory can be turned off after one was saved.
    *
-   * Only reached for a caller who does NOT hold `manage:system` — i.e. a `manage:storage` holder. Three
-   * things follow from the fact that a path on this server is the operator's territory rather than a
-   * site's, and only the first is about where the path points:
+   * - **Inside the data directory, a folder of its own.** Not the data directory itself, which
+   *   contains everything below; not inside one of `INTERNAL_DATA_DIRS` — `secure` holds other
+   *   targets' SSH keys, `cache` the files and blocks served to readers.
+   * - **Outside it, only while `security.storageAllowExternalPaths` is on**, and then never around the
+   *   data directory, nor the wiki's installation folder, inside it or around it: a disk target reads
+   *   every file in its folder in and writes uploads out into it, and a git target runs
+   *   `git clean -ffdx` over its own, so either one at the installation folder reads the wiki's
+   *   config and replaces its code.
+   * - **Never under a folder named with a leading dot**, which is how `.git` is kept out: a disk target
+   *   writing into a repository's `.git` can put a `core.fsmonitor` in its `config`, which git runs as
+   *   a command. Nothing a storage target writes for itself starts with a dot (`isIgnoredPath`).
    *
-   * - **An unchanged value is always allowed.** A `manage:system` operator may point a target
-   *   wherever they like, and a site administrator saving any other field on that target sends the
-   *   whole configuration back — so treating a value they did not touch as a change would lock them
-   *   out of the rest of the form. The comparison is between RESOLVED paths, so re-spelling
-   *   `./data/content` as `data/content` is correctly not a change.
-   * - **A `data` path must land inside the data directory.** That directory is the wiki's own, so
-   *   there is nothing there a site administrator did not already have. Moving a target from an
-   *   outside path INTO it is therefore allowed, and is the one way they can change such a value:
-   *   it gives reach up, never out.
-   * - **A `system` path cannot be set at all.** `gitBinaryPath` is an executable this server runs
-   *   and `sshPrivateKeyPath` is a key it reads; neither has a sensible value inside the data
-   *   directory, so there is no confined form of them to offer. Keeping the stored value is all a
-   *   site administrator can do.
+   * Compared without case, since a case-insensitive file system makes `Secure` the same folder.
+   *
+   * @param title What the folder is called in the refusal — the prop's title
+   */
+  localPathRefusal(title: string, value: string): string | null {
+    const resolved = resolveLocalPath(value)
+    if (
+      path
+        .relative(path.parse(resolved).root, resolved)
+        .split(path.sep)
+        .some((segment) => segment.startsWith('.'))
+    ) {
+      return `${title} cannot be a folder whose name starts with a dot, or inside one.`
+    }
+    const segments = dataPathSegments(value)?.map((segment) => segment.toLowerCase())
+    if (segments) {
+      if (segments.length < 1) {
+        return `${title} has to be a folder of its own inside the wiki's data directory, not the data directory itself.`
+      }
+      if ((INTERNAL_DATA_DIRS as readonly string[]).includes(segments[0])) {
+        return `${title} cannot be the "${segments[0]}" folder of the data directory, or inside it: the wiki keeps that folder for itself.`
+      }
+      return null
+    }
+    if (!WIKI.models.security.storagePolicy().allowExternalPaths) {
+      return `${title} has to be a folder inside the wiki's data directory (${dataPathRoot()}). A folder elsewhere on this server can be used only while "Allow Local Paths Outside the Data Directory" is on under Admin → Security → Storage.`
+    }
+    const lower = resolved.toLowerCase()
+    const dataRoot = dataPathRoot().toLowerCase()
+    const installRoot = path.resolve(WIKI.ROOTPATH).toLowerCase()
+    if (isSameOrInside(dataRoot, lower)) {
+      return `${title} cannot contain the wiki's data directory (${dataPathRoot()}).`
+    }
+    if (isSameOrInside(lower, installRoot) || isSameOrInside(installRoot, lower)) {
+      return `${title} cannot be the wiki's installation folder (${path.resolve(WIKI.ROOTPATH)}), a folder inside it other than the data directory, or a folder containing it.`
+    }
+    return null
+  }
+
+  /**
+   * Whether a path prop may be set to this value.
+   *
+   * - **An unchanged value is always allowed.** The admin area sends every target's whole
+   *   configuration back on any save, and the storage settings can be narrowed after a value was
+   *   saved, so treating a value nobody touched as a change would lock the whole form. What enforces
+   *   the settings on such a value is the module, which checks again before it uses one. The
+   *   comparison is between RESOLVED paths, so re-spelling `./data/content` as `data/content` is
+   *   correctly not a change.
+   * - **An empty value is a path being removed**, which falls back on the prop's default for a
+   *   folder and on no key at all for a key file.
+   * - **A `data` path** is held to `localPathRefusal`, and may not be the same folder as another
+   *   target's, or inside it, or around it — on any site, enabled or not, since enabling a target later
+   *   is not a path change and is never checked again.
+   * - **A `credential` path**, a key file on this server, can be set only while local credentials are
+   *   allowed (`security.storageAllowLocalCredentials`).
    *
    * @param stored The value as it currently stands, absent on a target being created
+   * @param otherRoots The folders every OTHER target uses, as they will stand once this request is
+   *   applied — see `localRoots`
    * @returns The reason it is refused, or null when it is allowed
    */
-  checkLocalPath(prop: ModuleProp, value: unknown, stored: unknown): string | null {
+  checkLocalPath(
+    prop: ModuleProp,
+    value: unknown,
+    stored: unknown,
+    otherRoots: StorageLocalRoot[]
+  ): string | null {
     if (typeof value !== 'string') {
       // -> Left to the type check below, which words it for the prop rather than for the path
       return null
@@ -932,21 +1046,92 @@ class Storage {
         (value.length > 0 &&
           stored.length > 0 &&
           resolveLocalPath(value) === resolveLocalPath(stored)))
-    if (unchanged) {
+    if (unchanged || value.length < 1) {
       return null
     }
-    // -> An empty value is a path being REMOVED rather than set — `gitBinaryPath` falls back to the
-    //    one on PATH, and nothing is read where a key path is blank
-    if (value.length < 1) {
-      return null
+    if (prop.localPath === 'credential') {
+      return WIKI.models.security.storagePolicy().allowLocalCredentials
+        ? null
+        : `${prop.title} is a file on this server, which a storage target can read only while "Allow Use of Local Credentials / Environment Variables" is on under Admin → Security → Storage.`
     }
-    if (prop.localPath === 'system') {
-      return `Only a system administrator can set ${prop.title}, as it points somewhere on this server rather than inside this wiki.`
+    const refusal = this.localPathRefusal(prop.title, value)
+    if (refusal) {
+      return refusal
     }
-    if (!isWithinDataPath(value)) {
-      return `${prop.title} has to be inside the wiki's data directory (${dataPathRoot()}). Only a system administrator can point it somewhere else.`
+    const resolved = resolveLocalPath(value).toLowerCase()
+    const overlapping = otherRoots.find((root) => {
+      const other = root.path.toLowerCase()
+      return isSameOrInside(resolved, other) || isSameOrInside(other, resolved)
+    })
+    if (overlapping) {
+      return `${prop.title} overlaps ${overlapping.path}, which another storage target uses. Each target needs a folder of its own, neither inside another target's nor around it.`
     }
     return null
+  }
+
+  /**
+   * Whether a git remote prop may be set to this value: a repository on another machine, for every
+   * caller and regardless of what the storage settings say.
+   *
+   * A remote on this machine — a path, relative or absolute, or a `file://` URL — reads any
+   * repository the wiki can read, and pushing to one runs `receive-pack` in that folder under ITS
+   * `config`, which can name a command (`core.alternateRefsCommand`, for one). Another target's working
+   * copy holds whatever its remote holds, a repository's layout included, so that is command execution
+   * for whoever can point one target at a folder inside another. A remote helper (`ext::`, `fd::`) or
+   * an unknown scheme is refused with it, as git's own reach rather than the network's.
+   *
+   * Checked even when unchanged: the `storage-reach-cleanup` migration cleared every stored remote this
+   * refuses. An empty value is a repository kept in the target's own folder and never pushed.
+   *
+   * @returns The reason it is refused, or null when it is allowed
+   */
+  checkGitRemote(prop: ModuleProp, value: unknown): string | null {
+    if (typeof value !== 'string' || value.length < 1) {
+      return null
+    }
+    switch (gitRemoteKind(value)) {
+      case 'network':
+        return null
+      case 'local':
+        return `${prop.title} has to be a repository on another server, never a path or a file:// URL on this one.`
+      default:
+        return `${prop.title} has to be an https://, http://, ssh:// or git:// URL, or user@host:path.`
+    }
+  }
+
+  /**
+   * Every folder on this server that a storage target is configured to use: one entry per `data`
+   * path prop of every target of every site, enabled or not, with these pending patches applied —
+   * so that two targets moved onto the same folder in one request are each refused.
+   *
+   * An empty value counts as the prop's default, which is the folder the module falls back on.
+   */
+  async localRoots(
+    patches: Array<{ target: StorageTarget; patch: StorageTargetInput }>
+  ): Promise<StorageLocalRoot[]> {
+    const roots: StorageLocalRoot[] = []
+    for (const row of await this.getTargets()) {
+      const definition = this.getDefinition(row.module)
+      if (!definition) {
+        continue
+      }
+      const pending = patches.find(({ target }) => target.id === row.id)?.patch.config
+      const config = this.buildConfig(
+        row.module,
+        pending ?? {},
+        (row.config ?? {}) as Record<string, any>
+      )
+      for (const [key, prop] of Object.entries(definition.props)) {
+        if (prop.localPath !== 'data') {
+          continue
+        }
+        const value = config[key] || prop.default
+        if (typeof value === 'string' && value.length > 0) {
+          roots.push({ targetId: row.id, path: resolveLocalPath(value) })
+        }
+      }
+    }
+    return roots
   }
 
   /**
@@ -955,16 +1140,21 @@ class Storage {
    * The props are a runtime declaration read from a YAML file, so no JSON Schema can cover them —
    * without this, a boolean prop would happily store the string `"maybe"`.
    *
+   * The same rules for every caller: `manage:system` is not a way round them. What a target may reach
+   * beyond its own configuration is the storage settings' to say (`security.storagePolicy`).
+   *
    * @param options.stored The config as it currently stands, which is what a path prop is compared
    *   against to decide whether this request is CHANGING it. Omit on a create, where there is none.
-   * @param options.unconfined Whether the caller may point a path prop anywhere on the machine, i.e.
-   *   whether they hold `manage:system`. See `checkLocalPath`.
+   * @param options.otherRoots What every other target's folders will be — see `localRoots`
    * @returns The reason it is invalid, or null when it is fine
    */
   validateConfig(
     moduleKey: string,
     incoming: Record<string, any> = {},
-    options: { stored?: Record<string, any>; unconfined?: boolean } = {}
+    options: {
+      stored?: Record<string, any>
+      otherRoots: StorageLocalRoot[]
+    }
   ): string | null {
     const props = this.getDefinition(moduleKey)?.props ?? {}
     for (const [key, value] of Object.entries(incoming)) {
@@ -975,11 +1165,27 @@ class Storage {
       if (!prop || prop.readOnly || value === undefined || isSensitiveMask(prop, value)) {
         continue
       }
-      if (prop.localPath && !options.unconfined) {
-        const refusal = this.checkLocalPath(prop, value, options.stored?.[key])
+      if (prop.localPath) {
+        const refusal = this.checkLocalPath(prop, value, options.stored?.[key], options.otherRoots)
         if (refusal) {
           return refusal
         }
+      }
+      if (prop.git === 'remote') {
+        const refusal = this.checkGitRemote(prop, value)
+        if (refusal) {
+          return refusal
+        }
+      }
+      // -> For everybody, and even when unchanged: a name git refuses cannot sync, and one starting
+      //    with a dash is an option to the commands it is handed to. Empty means the default
+      if (
+        prop.git === 'branch' &&
+        typeof value === 'string' &&
+        value.length > 0 &&
+        !isValidBranchName(value)
+      ) {
+        return `"${value}" is not a valid ${prop.title}. A branch name cannot start with a dash or contain spaces, "..", or any of ~ ^ : ? * [ \\.`
       }
       if (prop.enum) {
         // -> Enum entries are declared as `value` or `value|label`
@@ -999,11 +1205,43 @@ class Storage {
           if (typeof value !== 'number' || !Number.isFinite(value)) {
             return `${prop.title} must be a number.`
           }
+          if (prop.min !== null && value < prop.min) {
+            return `${prop.title} cannot be less than ${prop.min}.`
+          }
           break
         default:
           if (typeof value !== 'string') {
             return `${prop.title} must be a string.`
           }
+          // -> For everybody, and even when unchanged: an Azure account name is interpolated into
+          //    the host the module connects to, so anything but the name itself can move that host
+          if (prop.pattern && !new RegExp(`^(?:${prop.pattern})$`).test(value)) {
+            return `"${value}" is not a valid ${prop.title}. ${prop.hint}`.trim()
+          }
+      }
+    }
+    // -> A secret in use on a target being pointed elsewhere has to be entered again, or emptied:
+    //    `buildConfig` would drop it, and a save that answers OK and then fails every sync is no way
+    //    to find that out. One the target's settings no longer show is dropped without asking, since
+    //    nobody could see the field to empty it
+    const stored = options.stored
+    const moved = stored ? this.changedCredentialScope(props, incoming, stored) : []
+    if (stored && moved.length > 0) {
+      const config = this.buildConfig(moduleKey, incoming, stored)
+      for (const [key, prop] of Object.entries(props)) {
+        const value = incoming[key]
+        const kept = value === undefined || isSensitiveMask(prop, value)
+        if (
+          prop.sensitive &&
+          !prop.readOnly &&
+          kept &&
+          typeof stored[key] === 'string' &&
+          stored[key].length > 0 &&
+          modulePropApplies(prop, config)
+        ) {
+          const titles = moved.map((p) => p.title).join(' and ')
+          return `${prop.title} has to be entered again, because the ${titles} changed: a stored credential is only kept for the destination it was entered for. Enter it again, or empty the field to remove it.`
+        }
       }
     }
     return null
@@ -1012,14 +1250,13 @@ class Storage {
   /**
    * Check a target patch against what its module supports.
    *
-   * @param options.unconfined Whether the caller may point a path prop anywhere on this server, i.e.
-   *   whether they hold `manage:system`. See `checkLocalPath`.
+   * @param options.roots Every target's folders once this request is applied — see `localRoots`
    * @returns The reason it is invalid, or null when it is fine
    */
   validateTarget(
     target: StorageTarget,
     patch: StorageTargetInput,
-    options: { unconfined?: boolean } = {}
+    options: { roots: StorageLocalRoot[] }
   ): string | null {
     const definition = this.getDefinition(target.module)!
     if (patch.isEnabled === false && target.module === DB_MODULE) {
@@ -1088,7 +1325,7 @@ class Storage {
     }
     return this.validateConfig(target.module, patch.config, {
       stored: target.config,
-      unconfined: options.unconfined
+      otherRoots: options.roots.filter((root) => root.targetId !== target.id)
     })
   }
 

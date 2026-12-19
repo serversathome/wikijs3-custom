@@ -14,16 +14,12 @@
       </div>
       <div class="flex-none flex items-center">
         <!--
-          Each view's own control sits left of the toggle -- the search filters the list of menus, Apply
-          saves the configuration -- so that switching views leaves the toggle and the buttons where
-          they were. The rule goes with whichever it is.
+          Each view's own control sits left of the buttons -- the search filters the list of menus, Apply
+          saves the configuration -- so that switching views leaves the buttons where they were. The
+          rule goes with whichever it is.
         -->
         <template v-if="state.displayMode === `menus`">
-          <w-input
-            class="denser mr-4"
-            v-model="state.search"
-            dense
-           >
+          <w-input class="denser mr-4" v-model="state.search" dense>
             <template #prepend><w-icon class="opacity-50" name="la:search" size="20px" /></template>
           </w-input>
           <w-separator class="mr-4" vertical />
@@ -39,20 +35,6 @@
             :loading="state.loading > 0" />
           <w-separator class="mr-4" vertical />
         </template>
-        <w-btn-toggle
-          class="mr-4"
-          v-model="state.displayMode"
-          push
-          no-caps
-          :toggle-color="dark.isActive ? `white` : `black`"
-          :toggle-text-color="dark.isActive ? `black` : `white`"
-          :text-color="dark.isActive ? `white` : `black`"
-          :color="dark.isActive ? `dark-1` : `white`"
-          :options="[
-            { label: t('admin.navigation.menus'), value: 'menus' },
-            { label: t('admin.navigation.config'), value: 'config' }
-          ]" />
-        <w-separator class="mr-4" vertical />
         <w-btn
           class="acrylic-btn mr-2"
           icon="la:question-circle"
@@ -76,6 +58,16 @@
       </div>
     </div>
     <w-separator inset />
+    <div class="px-4 pt-4">
+      <w-tabs
+        v-model="state.displayMode"
+        no-caps
+        inline-label
+        :aria-label="t('admin.navigation.title')">
+        <w-tab name="menus" icon="la:bars" :label="t('admin.navigation.menus')" />
+        <w-tab name="config" icon="la:sliders-h" :label="t('admin.navigation.config')" />
+      </w-tabs>
+    </div>
     <!-- ========================================== -->
     <!-- MENUS -->
     <!-- ========================================== -->
@@ -221,6 +213,19 @@
                 :aria-label="t(`admin.navigation.showParentLink`)" />
             </w-item-section>
           </w-item>
+          <w-separator class="my-2" inset />
+          <w-item tag="label">
+            <blueprint-icon class="self-start" icon="width" />
+            <w-item-section>
+              <w-item-label>{{ t(`admin.navigation.truncateItems`) }}</w-item-label>
+              <w-item-label caption>{{ t(`admin.navigation.truncateItemsHint`) }}</w-item-label>
+            </w-item-section>
+            <w-item-section avatar>
+              <w-toggle
+                v-model="state.config.truncateItems"
+                :aria-label="t(`admin.navigation.truncateItems`)" />
+            </w-item-section>
+          </w-item>
         </w-card>
         <w-card class="pb-2">
           <w-card-header>
@@ -333,7 +338,8 @@ const state = reactive({
     deleteOrphanedMenus: false,
     includeStorageOperations: false,
     showParentLink: false,
-    showFolderPages: false
+    showFolderPages: false,
+    truncateItems: false
   }
 })
 
@@ -504,11 +510,12 @@ async function saveConfig() {
     if (!resp?.ok) {
       throw new Error(resp?.message || 'An unexpected error occured.')
     }
-    // -> The sidebar draws "Go up" and "In this folder" off these, so the site being read follows
-    //    the save at once
+    // -> The sidebar draws "Go up", "In this folder" and its labels' wrapping off these, so the
+    //    site being read follows the save at once
     if (adminStore.currentSiteId === siteStore.id) {
       siteStore.navigation.showParentLink = Boolean(state.config.showParentLink)
       siteStore.navigation.showFolderPages = Boolean(state.config.showFolderPages)
+      siteStore.navigation.truncateItems = Boolean(state.config.truncateItems)
     }
     notify({
       type: 'positive',

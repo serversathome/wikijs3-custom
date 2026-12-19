@@ -455,6 +455,44 @@ export const commentAnnotations = pgTable(
   (table) => [index('commentAnnotations_commentId_idx').on(table.commentId, table.position)]
 )
 
+// CSP REPORTS -------------------------
+/**
+ * What browsers reported the Content-Security-Policy blocking (or, in report-only mode, would have
+ * blocked) — the list under Admin → Security that shows what a policy breaks before it is enforced.
+ *
+ * One row per kind of violation rather than per report: a blocked tracker is reported on every page
+ * view, and what an administrator needs is that it happens, how often and where last. The endpoint
+ * is open to anybody (`controllers/csp.ts`), so the table is bounded — `models/cspReports.ts` keeps a
+ * fixed number of rows and forgets old ones — and nothing in it is more than a browser's say-so.
+ */
+export const cspReports = pgTable(
+  'cspReports',
+  {
+    id: uuid().primaryKey().defaultRandom(),
+    /** The directive that blocked it, e.g. `script-src-elem`. */
+    directive: varchar({ length: 64 }).notNull(),
+    /**
+     * What was blocked: an origin (`https://cdn.example.com`), or what the browser names instead of
+     * a URL — `inline`, `eval`, `data`, `blob`, `wasm-eval`, `trusted-types-sink`.
+     */
+    blocked: varchar({ length: 255 }).notNull(),
+    /** `enforce` when it was blocked, `report` when a report-only policy would have blocked it. */
+    disposition: varchar({ length: 16 }).notNull(),
+    /** The page it last happened on, without its query string. */
+    documentUrl: varchar({ length: 1024 }).notNull().default(''),
+    /** The script that tried, when the browser says, without its query string. */
+    sourceFile: varchar({ length: 1024 }).notNull().default(''),
+    lineNumber: integer(),
+    count: integer().notNull().default(1),
+    firstSeenAt: timestamp().notNull().defaultNow(),
+    lastSeenAt: timestamp().notNull().defaultNow()
+  },
+  (table) => [
+    uniqueIndex('cspReports_kind_idx').on(table.directive, table.blocked, table.disposition),
+    index('cspReports_lastSeenAt_idx').on(table.lastSeenAt)
+  ]
+)
+
 // FEEDBACK STATUSES -------------------
 /**
  * Where an idea on a feedback board stands: Open, Under Review, Planned, In Progress, Completed or
@@ -679,7 +717,7 @@ export const icons = pgTable(
 // IMPORT SESSIONS ---------------------
 /**
  * One run of **Administration → Utilities → Import from Wiki.js 2.x** (or **Import from Confluence**,
- * **Import from DokuWiki** or **Import from XWiki**), from the moment the operator
+ * **Import from DokuWiki**, **Import from XWiki** or **Import from MediaWiki**), from the moment the operator
  * presses Start until the package has been walked.
  *
  * A row rather than memory, for two reasons that both come from the import living in a browser tab:
@@ -709,8 +747,9 @@ export const importSessions = pgTable(
     /**
      * `wikijs2` (`manifest.source.kind` of a `.wkbackup`), `confluence` for a Confluence backup the
      * browser reads itself — whose streams `models/importConfluence.ts` writes — `dokuwiki` for a
-     * DokuWiki data directory read the same way, written by `models/importDokuwiki.ts`, or `xwiki` for
-     * an XWiki XAR, written by `models/importXwiki.ts`.
+     * DokuWiki data directory read the same way, written by `models/importDokuwiki.ts`, `xwiki` for
+     * an XWiki XAR, written by `models/importXwiki.ts`, or `mediawiki` for a MediaWiki XML dump,
+     * written by `models/importMediawiki.ts`.
      */
     source: varchar({ length: 32 }).notNull(),
     /** `[{ sourceId, siteId }]` — each package site paired with the target site it lands in. */
@@ -729,7 +768,7 @@ export const importSessions = pgTable(
      */
     htmlConversion: varchar({ length: 16 }).notNull().default('markdown'),
     /**
-     * The editor a DokuWiki import files its converted pages under: `visual` or `markdown`. Both
+     * The editor an imported wiki files its converted pages under: `visual` or `markdown`. Both
      * store the same markdown and render it through the same pipeline, so it decides only which
      * editor opens the page. Always `markdown` when `htmlConversion` is `html`, since the visual
      * editor cannot hold raw HTML.
@@ -789,11 +828,12 @@ export const importIdMap = pgTable(
  * What an import's records refer to each other by, when that is not an id of this wiki.
  *
  * Written by **Import from Confluence** (`models/importConfluence.ts`), **Import from DokuWiki**
- * (`models/importDokuwiki.ts`) and **Import from XWiki** (`models/importXwiki.ts`). A Confluence body names a page by its space and title, an attachment
+ * (`models/importDokuwiki.ts`), **Import from XWiki** (`models/importXwiki.ts`) and **Import from MediaWiki** (`models/importMediawiki.ts`). A Confluence body names a page by its space and title, an attachment
  * by its file name, a person by their account id, and its inline comments are anchored by a marker
  * inside a page body that the comments stream never sees; a DokuWiki body names a page or a file by
  * an id relative to its own namespace; an XWiki body names a document by a reference that may have to
- * be tried as several documents in turn. `importIdMap` cannot hold any of that: its target is a row id here, and these answers are a path, a
+ * be tried as several documents in turn; a MediaWiki body names a page by its title, which may be a
+ * redirect to another. `importIdMap` cannot hold any of that: its target is a row id here, and these answers are a path, a
  * display name, a described passage.
  *
  * The browser uploads the whole index before the first page, since a link points forward as often as
@@ -1474,9 +1514,8 @@ export const pageLinks = pgTable(
      */
     href: varchar({ length: 2048 }).notNull(),
     /**
-     * Which site the target belongs to. Usually the source's own, and another one for a link written
-     * as an absolute URL to a second site of this instance — those are worth following rather than
-     * writing off as external, since a move on either site breaks them just the same.
+     * Which site the target belongs to, which is always the source's own: a link to another site of
+     * this instance is external, and not recorded — see `resolveLink` in `helpers/pageLinks.ts`.
      */
     targetSiteId: uuid()
       .notNull()
@@ -1770,6 +1809,29 @@ export const rateLimits = pgTable(
   },
   // -> How the purge finds rows nothing has touched in a long while
   (table) => [index('rateLimits_updatedAt_idx').on(table.updatedAt)]
+)
+
+// SAML ASSERTIONS ---------------------
+/**
+ * Every SAML assertion a login has accepted, for as long as it could still be presented.
+ *
+ * An assertion is a bearer credential: whoever holds the posted `SAMLResponse` holds a login, until
+ * the time the provider gave it runs out. SAML Profiles §4.1.4.5 has the service provider remember
+ * the ID of each one it accepts for that long and refuse it a second time, which is this table. In
+ * the database rather than in each instance's memory so that a copy posted to the other instance of
+ * an HA set is refused too. Only assertions whose signature verified are written
+ * (`models/samlAssertions.ts`), and rows go once they are past `expiresAt` — see the
+ * `purgeSamlAssertions` task.
+ */
+export const samlAssertions = pgTable(
+  'samlAssertions',
+  {
+    /** SHA-256 of the issuer and the assertion's ID, in hex: both come from the provider, unbounded. */
+    keyHash: varchar({ length: 64 }).primaryKey(),
+    /** The last moment the assertion would still have been accepted, clock skew included. */
+    expiresAt: timestamp().notNull()
+  },
+  (table) => [index('samlAssertions_expiresAt_idx').on(table.expiresAt)]
 )
 
 // SETTINGS ----------------------------

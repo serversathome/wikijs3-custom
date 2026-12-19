@@ -1,7 +1,13 @@
 import { audit } from '../helpers/audit.ts'
 import { CustomError, isRedirectTarget } from '../helpers/common.ts'
-import { elevatedGroupGuard } from '../helpers/userGuards.ts'
-import { LIST_GROUPS_PERMISSIONS, SYSTEM_PERMISSION, isElevated } from '../models/groups.ts'
+import { elevatedGroupGuard, systemUserGuard } from '../helpers/userGuards.ts'
+import {
+  LIST_GROUPS_PERMISSIONS,
+  SYSTEM_PERMISSION,
+  isElevated,
+  samePermissions,
+  sameRules
+} from '../models/groups.ts'
 import type { FastifyInstance } from 'fastify'
 import type { GroupPatch, GroupRule } from '../models/groups.ts'
 
@@ -245,7 +251,7 @@ async function routes(app: FastifyInstance) {
       schema: {
         summary: 'Update a group',
         description:
-          'Updates any subset of the group fields. Omitted fields are left unchanged. The permissions of the root administrators group cannot be modified.',
+          'Updates any subset of the group fields. Omitted fields are left unchanged. The permissions of the root administrators group cannot be modified. A group that administers the wiki is changed only by a caller who may change who belongs to it.',
         tags: ['Groups'],
         params: {
           type: 'object',
@@ -284,6 +290,7 @@ async function routes(app: FastifyInstance) {
             },
             permissions: {
               type: 'array',
+              uniqueItems: true,
               items: {
                 type: 'string'
               }
@@ -396,10 +403,7 @@ async function routes(app: FastifyInstance) {
       //    unmanageable with no way to grant `manage:system` back. Resending the current set is
       //    allowed, so that a client editing other fields can still submit the whole group.
       if (patch.permissions && group.id === WIKI.config.auth.rootAdminGroupId) {
-        const isUnchanged =
-          patch.permissions.length === group.permissions.length &&
-          patch.permissions.every((p) => group.permissions.includes(p))
-        if (!isUnchanged) {
+        if (!samePermissions(patch.permissions, group.permissions)) {
           throw new CustomError(
             'groupUpdateRootAdminPermissions',
             'Cannot modify the permissions of the root administrators group.'
@@ -423,9 +427,7 @@ async function routes(app: FastifyInstance) {
       */
       if (patch.permissions && !WIKI.models.groups.holdsSystemPermission(req)) {
         const callerPermissions = req.apiKey?.permissions ?? req.session?.permissions ?? []
-        const unchanged =
-          group.permissions.length === patch.permissions.length &&
-          group.permissions.every((permission) => patch.permissions!.includes(permission))
+        const unchanged = samePermissions(group.permissions, patch.permissions)
         if (!callerPermissions.includes('manage:groups')) {
           if (!unchanged) {
             throw new CustomError(
@@ -461,6 +463,29 @@ async function routes(app: FastifyInstance) {
         )
         if (tfaRefusal) {
           throw tfaRefusal
+        }
+      }
+
+      /*
+        Everything else about a group that administers the wiki is held to the same line again, as
+        SCIM holds a rename. The name most of all: an identity provider's group claim is matched to
+        wiki groups by name (`users.applyProviderGroups`), so renaming an elevated group after a
+        directory group the caller belongs to is staffing it with themselves at their next sign-in.
+        The redirects send every administrator in the group somewhere at sign-in and sign-out, and
+        the rules decide what they may do on the pages -- none of it is the lower rung's to set for
+        the rung above it. Compared rather than refused when present, so the editor's round trip of the
+        whole group still saves.
+      */
+      const modified =
+        (patch.name !== undefined && patch.name.trim() !== group.name) ||
+        (['redirectOnLogin', 'redirectOnFirstLogin', 'redirectOnLogout'] as const).some(
+          (key) => patch[key] !== undefined && patch[key] !== group[key]
+        ) ||
+        (patch.rules !== undefined && !sameRules(patch.rules, group.rules))
+      if (modified) {
+        const modifyRefusal = elevatedGroupGuard(req, group, 'modify the group')
+        if (modifyRefusal) {
+          throw modifyRefusal
         }
       }
 
@@ -642,7 +667,7 @@ async function routes(app: FastifyInstance) {
       schema: {
         summary: 'Assign a user to a group',
         description:
-          'System users (the guest account) cannot be assigned: their group membership is fixed at install time.',
+          'System users (the guest account) cannot be assigned: their group membership is fixed at install time. An account in a group holding manage:system is assigned only by a caller who holds it too.',
         tags: ['Groups'],
         params: {
           type: 'object',
@@ -688,6 +713,12 @@ async function routes(app: FastifyInstance) {
       if (systemGroupRefusal) {
         throw systemGroupRefusal
       }
+      // -> The person as well as the group, as the user editor and SCIM ask: an account protected by
+      //    `manage:system` is re-grouped by nothing short of it, whichever side the change comes from
+      const systemUserRefusal = await systemUserGuard(req, user.id)
+      if (systemUserRefusal) {
+        throw systemUserRefusal
+      }
 
       /*
         The guests group and the guest account belong to each other and to nothing else — the group is
@@ -732,7 +763,7 @@ async function routes(app: FastifyInstance) {
       schema: {
         summary: 'Unassign a user from a group',
         description:
-          'Removes the user from the group. The last remaining user cannot be removed from the root administrators group, and system users (the guest account) cannot be unassigned at all.',
+          'Removes the user from the group. The last remaining user cannot be removed from the root administrators group, system users (the guest account) cannot be unassigned at all, and an account in a group holding manage:system is unassigned only by a caller who holds it too.',
         tags: ['Groups'],
         params: {
           type: 'object',
@@ -767,6 +798,10 @@ async function routes(app: FastifyInstance) {
       const systemGroupRefusal = elevatedGroupGuard(req, group)
       if (systemGroupRefusal) {
         throw systemGroupRefusal
+      }
+      const systemUserRefusal = await systemUserGuard(req, req.params.userId)
+      if (systemUserRefusal) {
+        throw systemUserRefusal
       }
 
       // -> Removing the guest account from the guests group would strip anonymous visitors of the

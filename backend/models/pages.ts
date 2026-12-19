@@ -576,6 +576,12 @@ export interface PageDescription {
    * about to boot the SPA is served the head alone.
    */
   render: string | null
+  /**
+   * Whether the page is password protected. A blog's or a feedback board's front page keeps its body
+   * outside `render` — its introduction and its listing — and the password covers that too, as the
+   * app's lock screen does.
+   */
+  isProtected: boolean
   updatedAt: Date
   /**
    * Whether a search engine should list it — `isSearchable`, and off as well for the two cases with
@@ -2119,6 +2125,7 @@ class Pages {
       description: row.description,
       editor: row.editor,
       render: isProtected || isRedirect ? null : row.render,
+      isProtected,
       updatedAt: row.updatedAt,
       isIndexable: row.isSearchable && !isProtected && !isRedirect,
       alternates: await this.readableAlternates(siteId, row.localeGroupId, actor)
@@ -2776,6 +2783,21 @@ class Pages {
       values.toc = toc
       values.searchContent = text
       renderHrefs = links
+    } else if (
+      values.content !== undefined &&
+      values.content !== existing.content &&
+      existing.render
+    ) {
+      /*
+        New source and no HTML for it: the old render stays until a render of the new source lands,
+        but cut down to what this author may embed. Left whole, it would go on claiming the previous
+        author's `<iframe>` and `<style>` rights for this author's source, and Rerender All Pages and
+        Check and Fix Content take a page's rights from its render (`rendering.inheritedPermissions`).
+      */
+      const narrowed = WIKI.models.rendering.narrowRender(existing.render, allowed)
+      if (narrowed !== existing.render) {
+        values.render = narrowed
+      }
     }
 
     if (CONFIG_FIELDS.some((field) => patch[field] !== undefined)) {
@@ -3741,6 +3763,8 @@ class Pages {
     // -> A board's front page is what page access is resolved against: see `models/feedback.ts`
     await WIKI.models.feedback.pageChanged(editor)
 
+    // -> Whole and unlocked, password included: only a caller holding `delete:pages` gets here, which
+    //    is edit-level access to the page (see the restore route)
     return { page: (await this.getPage({ siteId, id: page.id })) as Page, versionId }
   }
 
@@ -4189,7 +4213,8 @@ class Pages {
           existing[0].id,
           // -> No `render`: the page keeps the HTML it has until the queued render replaces it. Stale
           //    for a moment is better than blank — and blank for good if that render never lands,
-          //    which is every pull on an instance without the Puppeteer extension.
+          //    which is every pull on an instance without the Puppeteer extension. Less its embeds and
+          //    styles, which this permissionless actor could not have saved (`updatePage`).
           {
             title,
             description,
@@ -4247,11 +4272,15 @@ class Pages {
     // -> A new page has no HTML until something renders it, and an overwritten one still has the HTML
     //    of its previous content. Rendering takes a headless browser this instance may not have. Best
     //    effort: the page is in the wiki either way, and a re-render can be asked for once one is.
-    try {
-      await this.queueRerender(siteId, page.id, actor)
-    } catch (err: any) {
-      WIKI.logger.warn(`Could not queue a render for the imported page ${normalized} [ SKIPPED ]`)
-      WIKI.logger.warn(err.message)
+    //    A page with no body — a redirection, which an import writes by the thousand — has nothing to
+    //    render, and asking only filled the log with a refusal per page.
+    if (!isBodylessEditor(page.editor)) {
+      try {
+        await this.queueRerender(siteId, page.id, actor)
+      } catch (err: any) {
+        WIKI.logger.warn(`Could not queue a render for the imported page ${normalized} [ SKIPPED ]`)
+        WIKI.logger.warn(err.message)
+      }
     }
 
     return page
