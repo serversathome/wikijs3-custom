@@ -44,6 +44,7 @@ import {
   maintenanceRefusalMessage
 } from './helpers/maintenance.ts'
 import {
+  isCanonicalUuid,
   isLocalRedirectPath,
   isPageUrl,
   originOf,
@@ -324,6 +325,9 @@ async function initHTTPServer() {
       //    its `Plugin` type is not importable to state this more precisely.)
       plugins: [[ajvFormats.default, {}] as any],
       onCreate: (ajv: any) => {
+        // -> Replaces the `uuid` format `ajv-formats` registered above, which takes either case: an
+        //    id in any spelling but the stored one is refused here. See `isCanonicalUuid`.
+        ajv.addFormat('uuid', isCanonicalUuid)
         // -> Accepts the shorthand, alpha and full forms a color picker can produce:
         //    #RGB, #RGBA, #RRGGBB and #RRGGBBAA
         ajv.addFormat('hexcolor', (data: unknown) => {
@@ -723,13 +727,17 @@ async function initHTTPServer() {
     if (!header?.startsWith('Bearer ')) {
       return
     }
-    const urlPath = req.url.split('?')[0]!
-    const isMcp = urlPath === '/_mcp' || urlPath.startsWith('/_mcp/')
+    // -> The route the router matched, not the raw URL, which it percent-decodes before matching
+    //    (see `surfaceOf` in `helpers/maintenance.ts`). Metrics is a hook rather than a route, and is
+    //    matched on the path as it came
+    const routePath = req.routeOptions.url ?? ''
+    const isApi = routePath.startsWith('/_api/')
+    const isMcp = routePath === '/_mcp' || routePath.startsWith('/_mcp/')
     if (
-      !req.url.startsWith('/_api/') &&
-      !req.url.startsWith('/_scim/') &&
+      !isApi &&
+      !routePath.startsWith('/_scim/') &&
       !isMcp &&
-      !WIKI.models.metrics.matches(urlPath)
+      !WIKI.models.metrics.matches(req.url.split('?')[0]!)
     ) {
       return
     }
@@ -776,7 +784,7 @@ async function initHTTPServer() {
           'This token was granted to an MCP client and is accepted by /_mcp only.'
         )
       }
-      if (!req.url.startsWith('/_api/')) {
+      if (!isApi) {
         return reply.forbidden(
           'Personal access tokens are accepted by the /_api and /_mcp endpoints only.'
         )

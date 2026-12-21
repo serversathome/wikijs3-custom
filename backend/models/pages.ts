@@ -41,7 +41,8 @@ const EDITOR_CONTENT_TYPES: Record<string, string> = {
   excalidraw: 'excalidraw',
   redirect: 'redirect',
   blog: 'blog',
-  feedback: 'feedback'
+  feedback: 'feedback',
+  base: 'base'
 }
 
 /**
@@ -85,7 +86,8 @@ export const PAGE_FILE_EXTENSIONS: Record<string, string> = {
   excalidraw: 'excalidraw',
   redirect: 'json',
   blog: 'json',
-  feedback: 'json'
+  feedback: 'json',
+  base: 'json'
 }
 
 /** For a content type added since this was written. */
@@ -169,6 +171,27 @@ const BLOG_EDITOR = 'blog'
 export const FEEDBACK_EDITOR = 'feedback'
 
 /**
+ * The editor whose pages are a base: tables of records edited together, live, with no save.
+ *
+ * Bodyless like a blog: what its content column holds is a settings document, and an empty one —
+ * the tables, fields, records and views are `models/bases.ts`'s, kept beside the page and changed only
+ * through `bases.commit`. Created with its page (`createPage`), set aside and brought back with it
+ * (`deletePage`, `restorePage`), and never part of a set of translations (`applyLocaleRelations`).
+ */
+export const BASE_EDITOR = 'base'
+
+/**
+ * The icon a page of these editors is created with when its creator names none, as their editors start
+ * one with (`EDITOR_DEFAULT_ICONS` in the frontend's page store): so a base or a drawing made through
+ * the API or an MCP tool is marked as one too. Any other page with no icon keeps none, and is drawn
+ * with the default one.
+ */
+export const EDITOR_DEFAULT_ICONS: Readonly<Record<string, string>> = {
+  [BASE_EDITOR]: 'mdi:file-table-outline',
+  excalidraw: 'mdi:draw'
+}
+
+/**
  * The editors whose pages have no body, and whose content column holds a settings document instead.
  *
  * A set rather than a flag per editor, because the same three questions get asked of each of them in
@@ -178,7 +201,7 @@ export const FEEDBACK_EDITOR = 'feedback'
  * redirection is asked about *as a redirection*: staying out of the sitemap, never being indexable
  * and never being searchable are facts about a doorway, not about having no body.
  */
-const BODYLESS_EDITORS = new Set([REDIRECT_EDITOR, BLOG_EDITOR, FEEDBACK_EDITOR])
+const BODYLESS_EDITORS = new Set([REDIRECT_EDITOR, BLOG_EDITOR, FEEDBACK_EDITOR, BASE_EDITOR])
 
 /** Whether `editor` writes a settings document rather than something to read. */
 export function isBodylessEditor(editor: string): boolean {
@@ -210,9 +233,28 @@ export function normalizeBodylessContent(
       return normalizeBlogContent(content)
     case FEEDBACK_EDITOR:
       return normalizeFeedbackContent(content)
+    case BASE_EDITOR:
+      return normalizeBaseContent(content)
     default:
       return content
   }
+}
+
+/**
+ * A base's settings document: nothing, for now, and always the same spelling of it. Everything a base
+ * holds is kept beside the page (`models/bases.ts`), and the structure lock is on the base rather than
+ * here so that restoring an old version of the page never flips it.
+ */
+function normalizeBaseContent(content: string | undefined): string {
+  try {
+    const parsed = JSON.parse(content || '{}')
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('not an object')
+    }
+  } catch {
+    throw new CustomError('pageBaseInvalidContent', "A base's settings must be a JSON object.")
+  }
+  return '{}'
 }
 
 /**
@@ -299,6 +341,12 @@ export interface PageLocaleRelation {
    * rule that addresses pages by tag cannot answer without them.
    */
   tags: string[]
+  /**
+   * Whether the counterpart is live. Not shown to a client either — dropped by the response schemas
+   * like `tags` — but a list read for a requester has to be cut by the publish rule as well as by
+   * `read:pages`, and a list read with drafts let in (a save's answer) cannot be cut without it.
+   */
+  isLive: boolean
 }
 
 /**
@@ -476,6 +524,11 @@ export interface PageInput {
    * field: it belongs to the version this save produces, and is recorded on the history row.
    */
   reasonForChange?: string
+  /**
+   * For a new base: the base of another page to copy — a template it is created from, or the page it
+   * duplicates — with or without its records. The caller has checked that the author may read it.
+   */
+  baseCopyFrom?: { pageId: string; withRecords: boolean } | null
 }
 
 /** What bringing a page back out of the recycle bin takes. */
@@ -1297,7 +1350,7 @@ class Pages {
           typeof unpublished !== 'function' ||
           unpublished({ siteId, locale: row.locale, path: row.path, tags: row.tags ?? [] })
       )
-      .map(({ locale, path, title, tags }) => ({ locale, path, title, tags }))
+      .map(({ locale, path, title, tags, isLive }) => ({ locale, path, title, tags, isLive }))
   }
 
   /**
@@ -1350,7 +1403,8 @@ class Pages {
         locale: page.locale,
         path: page.path,
         title: page.title,
-        tags: page.tags
+        tags: page.tags,
+        isLive: page.isLive
       },
       relations: await this.localeRelationsFor(siteId, {
         localeGroupId: page.localeGroupId,
@@ -1410,6 +1464,7 @@ class Pages {
     tags: string[]
     localeGroupId: string | null
     isLive: boolean
+    editor: string
   } | null> {
     const rows = await WIKI.db
       .select({
@@ -1419,6 +1474,7 @@ class Pages {
         title: pagesTable.title,
         tags: pagesTable.tags,
         localeGroupId: pagesTable.localeGroupId,
+        editor: pagesTable.editor,
         isLive: sql<boolean>`${liveCondition(pagesTable)}`.mapWith(Boolean)
       })
       .from(pagesTable)
@@ -1489,6 +1545,27 @@ class Pages {
   }
 
   /**
+   * Whether a save may put a page into this page's set of translations, or take it out of one:
+   * `write:pages` on it.
+   *
+   * Belonging to a set is part of what a page shows — every reader of it is offered the others in
+   * the locale selector — so changing which set it is in is editing it, and reading it is not enough.
+   * Asked only of a page `mayNameCounterpart` has already let the actor see.
+   */
+  private mayRelocateCounterpart(
+    actor: AccessActor,
+    siteId: string,
+    page: { locale: string; path: string; tags: string[] | null }
+  ): boolean {
+    return WIKI.models.groups.checkAccess(actor, 'write:pages', {
+      siteId,
+      locale: page.locale,
+      path: page.path,
+      tags: page.tags ?? []
+    })
+  }
+
+  /**
    * Set the locale group a page belongs to: which pages are this page in another language.
    *
    * **The list states the whole group, not this page's half of it.** The panel that sends it shows
@@ -1512,6 +1589,13 @@ class Pages {
    * the list leaves out is kept, since nobody can mean to remove a page they were never shown; and a
    * refusal caused by one says which slot is taken without saying by what.
    *
+   * **A page the author may see but not edit is neither joined nor dropped either**
+   * (`mayRelocateCounterpart`). Naming one that is not already in this page's set, or leaving out
+   * one that is, is refused: either would change what that page's readers are offered, which is not
+   * for somebody without `write:pages` on it to do. Echoing it back changes nothing and is accepted.
+   * The rest of a set being joined still comes along unasked, since it is the named page's set and
+   * whoever may edit that page may edit its set.
+   *
    * @param page The page being saved, as it stands in the database.
    * @param wanted Its counterparts. Empty dissolves the group, leaving every member unrelated.
    * @param actor Who is saving, which decides what in the set they may see.
@@ -1528,6 +1612,27 @@ class Pages {
     */
     const desired = new Map<string, { id: string; path: string; localeGroupId: string | null }>()
     desired.set(page.locale, { id: page.id, path: '', localeGroupId: page.localeGroupId })
+
+    /*
+      A base is never part of a set of translations: its records are one set of data, not a text that
+      reads differently per language. Refused for the base itself and for a base named as a counterpart.
+    */
+    const namesOthers = (wanted ?? []).some((entry) => {
+      const locale = (entry?.locale ?? '').trim()
+      return locale && locale !== page.locale
+    })
+    if (namesOthers) {
+      const [own] = await WIKI.db
+        .select({ editor: pagesTable.editor })
+        .from(pagesTable)
+        .where(eq(pagesTable.id, page.id))
+      if (own?.editor === BASE_EDITOR) {
+        throw new CustomError(
+          'pageBaseNoTranslations',
+          'A base cannot be part of a set of translations.'
+        )
+      }
+    }
 
     for (const entry of wanted ?? []) {
       const locale = (entry?.locale ?? '').trim()
@@ -1552,8 +1657,22 @@ class Pages {
           `There is no page at "${path}" in locale ${locale} to relate this page to.`
         )
       }
+      // -> Seen, so refused in words of its own: saying so tells the author nothing they cannot read
+      if (!isMember && !this.mayRelocateCounterpart(actor, siteId, target)) {
+        throw new CustomError(
+          'pageLocaleRelationForbidden',
+          `You are not allowed to edit "${path}" in locale ${locale}, so it cannot be made a translation of this page.`,
+          403
+        )
+      }
       if (target.id === page.id) {
         continue
+      }
+      if (target.editor === BASE_EDITOR) {
+        throw new CustomError(
+          'pageBaseNoTranslations',
+          'A base cannot be part of a set of translations.'
+        )
       }
       const claimed = desired.get(locale)
       if (claimed && claimed.id !== target.id) {
@@ -1604,7 +1723,15 @@ class Pages {
         if (groupId === page.localeGroupId) {
           if (visible) {
             // -> A member of this page's own group that the request does not name: the author took it
-            //    out of the set, or pointed that locale at a different page, so it is dropped below
+            //    out of the set, or pointed that locale at a different page, so it is dropped below --
+            //    which is editing that page as much as joining it would be
+            if (!this.mayRelocateCounterpart(actor, siteId, member)) {
+              throw new CustomError(
+                'pageLocaleRelationForbidden',
+                `You are not allowed to edit "${member.path}" in locale ${member.locale}, so it cannot be taken out of this page's set of translations.`,
+                403
+              )
+            }
             continue
           }
           /*
@@ -2443,7 +2570,7 @@ class Pages {
         description: input.description ?? '',
         editor,
         hash,
-        icon: input.icon ?? '',
+        icon: input.icon ?? EDITOR_DEFAULT_ICONS[editor] ?? '',
         /*
           A redirection is a doorway rather than a destination, so it stays out of the browse menu
           unless its author says otherwise -- the same default the redirect editor's own toggle
@@ -2475,6 +2602,16 @@ class Pages {
     const page = inserted[0]
 
     try {
+      // -> Before the tree entry, inside the same rollback: a base page with no base behind it would
+      //    be a page nobody could open
+      if (editor === BASE_EDITOR) {
+        await WIKI.models.bases.createForPage({
+          siteId,
+          pageId: page.id,
+          actorId: actor.id,
+          copyFrom: input.baseCopyFrom
+        })
+      }
       /*
         Before the tree entry, so that both live inside the same rollback: a translation set that
         cannot be joined -- the French page is already somebody else's French version -- has to refuse
@@ -2502,6 +2639,9 @@ class Pages {
       // -> A page with no tree entry is invisible to navigation and to the file manager, which is
       //    worse than not having saved it at all
       await WIKI.db.delete(pagesTable).where(eq(pagesTable.id, page.id))
+      if (editor === BASE_EDITOR) {
+        await WIKI.models.bases.discardForPage(page.id)
+      }
       throw err
     }
 
@@ -2620,7 +2760,15 @@ class Pages {
       .update(pagesTable)
       .set({ isEditLocked })
       .where(and(eq(pagesTable.id, id), eq(pagesTable.siteId, siteId)))
-      .returning({ id: pagesTable.id })
+      .returning({ id: pagesTable.id, editor: pagesTable.editor })
+    // -> A base is edited live, so the people with it open are told rather than finding out at their
+    //    next change
+    if (updated[0]?.editor === BASE_EDITOR) {
+      const base = await WIKI.models.bases.getForPage(id)
+      if (base) {
+        WIKI.collab.baseSettingsChanged(base.id, { editLocked: isEditLocked })
+      }
+    }
     return updated.length > 0
   }
 
@@ -3497,7 +3645,14 @@ class Pages {
     // -> Out of its set of translations first, which dissolves the set if this leaves one page in
     //    it: a group of one is no group, and the survivor's locale picker would offer nothing
     await this.detachFromLocaleGroup(siteId, id)
+    // -> Read before the row goes, since its suggestions go with it, and cleared once it has
+    const submissionIds = await WIKI.models.approvals.submissionIdsOn([id])
     await WIKI.db.delete(pagesTable).where(eq(pagesTable.id, id))
+    await WIKI.models.notifications.clearReviews(submissionIds)
+    // -> Set aside with the page, for a restore to bring back
+    if (page.editor === BASE_EDITOR) {
+      await WIKI.models.bases.markDeleted([id])
+    }
     await WIKI.models.tree.deleteEntry(id)
     // -> Every link to it, by any of the three ways a link can name it, now points at nothing
     await WIKI.models.pageLinks.refreshLinksTo(siteId, {
@@ -3709,6 +3864,10 @@ class Pages {
       await WIKI.db.delete(pagesTable).where(eq(pagesTable.id, page.id))
       throw err
     }
+    // -> Under the same id, so the base set aside with it is the one that comes back
+    if (editor === BASE_EDITOR) {
+      await WIKI.models.bases.markRestored(page.id)
+    }
 
     // -> Outside the rollback, as on a create: the folder is a convenience, see `createPage`
     if (editor === BLOG_EDITOR || editor === FEEDBACK_EDITOR) {
@@ -3870,12 +4029,19 @@ class Pages {
       siteId,
       entries.map((entry) => entry.id)
     )
+    // -> As in `deletePage`: read before the rows go, cleared once they have
+    const submissionIds = await WIKI.models.approvals.submissionIdsOn(
+      entries.map((entry) => entry.id)
+    )
     await WIKI.db.delete(pagesTable).where(
       inArray(
         pagesTable.id,
         entries.map((entry) => entry.id)
       )
     )
+    await WIKI.models.notifications.clearReviews(submissionIds)
+    // -> As in `deletePage`: any bases among them are set aside for a restore
+    await WIKI.models.bases.markDeleted(entries.map((entry) => entry.id))
     // -> As for a single page: whatever linked to any of them is now a red link
     await WIKI.models.pageLinks.refreshLinksTo(siteId, {
       paths: entries.map((entry) => ({
@@ -4102,7 +4268,16 @@ class Pages {
       .from(pagesTable)
       .where(eq(pagesTable.siteId, siteId))
 
-    return rows.map((row) => this.toStoragePage(siteId, undefined, row, row.content ?? ''))
+    const result = []
+    for (const row of rows) {
+      // -> A base's document in place of its page's empty content, as `storage.mirrorPage` does
+      const content =
+        row.editor === BASE_EDITOR
+          ? await WIKI.models.bases.exportDocumentForPage(row.id)
+          : (row.content ?? '')
+      result.push(this.toStoragePage(siteId, undefined, row, content))
+    }
+    return result
   }
 
   /**
@@ -4158,6 +4333,17 @@ class Pages {
     authorId: string
     overwrite?: boolean
   }): Promise<Page | null> {
+    /*
+      A base is exported to storage and never imported (`dev/specs/bases.md` §13): its file is a copy
+      of tables edited live in the wiki, and reading one back would replace them. Left alone, and said
+      so once per file; the next export writes the base's own document over it.
+    */
+    if (editor === BASE_EDITOR) {
+      WIKI.logger.info(
+        `Not importing ${locale}/${path}: bases are exported to storage and never imported.`
+      )
+      return null
+    }
     // -> A page written before underscores became hyphens is found under its own path, and one written
     //    since under the path this file would be written as — so that a tree the wiki exported itself
     //    comes back in onto the pages it came from, rather than beside them

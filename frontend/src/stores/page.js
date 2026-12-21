@@ -17,6 +17,16 @@ import { useUserStore } from './user'
 export const DEFAULT_PAGE_ICON = 'mdi:file-document-outline'
 
 /**
+ * The icon a new page of these editors starts with instead, from the same seeded set: a table for a
+ * base, a pen for a drawing. Mirrored by `EDITOR_DEFAULT_ICONS` in the backend's `models/pages.ts`,
+ * for a page created through the API.
+ */
+export const EDITOR_DEFAULT_ICONS = {
+  base: 'mdi:file-table-outline',
+  excalidraw: 'mdi:draw'
+}
+
+/**
  * The page properties a copy of a page starts with, as `pageDuplicate` reads them off the source.
  *
  * Everything the properties panel edits, less the four a copy cannot be given. `title`, `path` and
@@ -158,6 +168,12 @@ export const usePageStore = defineStore('page', {
     authorHasAvatar: false,
     /** `mcp` when the version that stands was written by an AI assistant on the author's behalf. */
     editedVia: null,
+    /**
+     * For a base being created as a copy of another — a duplicate, a template — the page whose base
+     * is copied, and whether its records come too: `{ pageId, withRecords }`, or null. Not a field of
+     * the page: it goes up with the create (`baseCopyFrom` in `POST /pages`) and nowhere else.
+     */
+    baseCopyFrom: null,
     /**
      * The blog this page is a post of, as `{ path, title }`, or null for a page that is not in one.
      *
@@ -306,6 +322,12 @@ export const usePageStore = defineStore('page', {
       max: 2
     },
     updatedAt: '',
+    /**
+     * A base's last change while it is open, `{ pageId, at, name }`, kept by `PageBase.vue` from the
+     * base store: what the page's top bar dates and credits it by when that is later than `updatedAt`.
+     * Here so that the top bar need not load the base store, and the base's code with it, on every page.
+     */
+    baseLastEdit: null,
     /**
      * Whether this reader may suggest edits to this page, i.e. an enabled approval rule covers it and
      * names a group they are in. Answered by the server, since neither the rules nor the reader's
@@ -848,7 +870,7 @@ export const usePageStore = defineStore('page', {
         editor,
         title: title ?? '',
         description: description ?? '',
-        icon: props.icon ?? DEFAULT_PAGE_ICON,
+        icon: props.icon ?? EDITOR_DEFAULT_ICONS[editor] ?? DEFAULT_PAGE_ICON,
         iconColor: props.iconColor ?? '',
         // -> Never carried over by a copy: see `DUPLICATED_PAGE_PROPS`
         alias: '',
@@ -918,6 +940,7 @@ export const usePageStore = defineStore('page', {
         feedback: null,
         // -> Its creator's, as every page starts; never carried over by a copy either
         ownership: { mode: 'creator', users: [], groups: [] },
+        baseCopyFrom: editor === 'base' ? (props.baseCopyFrom ?? null) : null,
         lifecycleRules: [],
         lifecycleBanner: null,
         // -> Not the page this one was started from: a copy of a locked page is a new, open one
@@ -997,7 +1020,10 @@ export const usePageStore = defineStore('page', {
             ...pick(pageData, DUPLICATED_PAGE_PROPS),
             relations: (pageData.relations ?? []).map((r) =>
               pick(r, ['id', 'position', 'label', 'caption', 'icon', 'target'])
-            )
+            ),
+            // -> A base's tables are kept beside the page, so a copy of one names the base to copy
+            baseCopyFrom:
+              pageData.editor === 'base' ? { pageId: pageData.id, withRecords: true } : null
           }
         })
       } catch (err) {
@@ -1090,7 +1116,10 @@ export const usePageStore = defineStore('page', {
         content: pageData.content,
         props: {
           ...pick(pageData, TEMPLATE_PAGE_PROPS),
-          tocDepth: pick(pageData.tocDepth, ['min', 'max'])
+          tocDepth: pick(pageData.tocDepth, ['min', 'max']),
+          // -> A base template is its tables, fields and views, and the records it starts with
+          baseCopyFrom:
+            pageData.editor === 'base' ? { pageId: pageData.id, withRecords: true } : null
         },
         fromNavigate
       })
@@ -1231,6 +1260,15 @@ export const usePageStore = defineStore('page', {
         await this.pageLoadSource()
       } else {
         await this.pageLoad(loadArgs)
+      }
+      /*
+        A base has no editor to open on it: its tables are edited where they are read, and its page
+        settings in the properties panel over them (`BasePageHeader.vue`). `/_edit/...` on one is a
+        link or a typed address, which the page view answers by going to the base itself. Asked before
+        the lock, which is no reason to turn away from a base that was never going to be edited here.
+      */
+      if (this.editor === 'base') {
+        throw new Error('ERR_PAGE_IS_BASE')
       }
       /*
         Asked of the page just loaded, not of a button: the Edit button is disabled on a locked page,
@@ -1478,7 +1516,10 @@ export const usePageStore = defineStore('page', {
               ...body,
               locale: this.locale,
               path: this.path,
-              editor: editorStore.editor
+              editor: editorStore.editor,
+              ...(editorStore.editor === 'base' && this.baseCopyFrom
+                ? { baseCopyFrom: this.baseCopyFrom }
+                : {})
             }
           }).json()
         )
