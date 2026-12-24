@@ -28,6 +28,14 @@ block reads as a source the block carries: an emptied tab came back from a save 
 nowhere to type. Leave it off a block whose body may be either kind — `block-gallery` takes a list of
 images or one fenced source, and the editor treats the two differently.
 
+**A block may bring its own body editor**, for a body that is drawn rather than typed: it names a
+`contentEditor` key that is not one of the wiki's (`code`, `drawio`) — by convention its own tag,
+`block-xyz` — and its component class defines `static async createEditor(container, options)`, which
+loads the editor with a dynamic `import()` so readers never download it. Its body is then a canvas —
+folded in the source editors, the editor opened on insert — unless it declares `contentBody: 'text'`
+for a body people read. The whole contract, with a worked example, is [§9 of the package spec](../dev/specs/wkblock.md#9-content-editors);
+`frontend/src/components/BlockContentCustom.vue` is the wiki's side of it.
+
 **A prop is text, and never reaches anything that parses HTML.** A block's code is trusted (built-in,
 or uploaded by an administrator), but its props are written by whoever wrote the page — and the
 server sanitizer passes a declared prop's value through as it is: it drops `on*` attribute names and
@@ -40,6 +48,13 @@ stored XSS reachable by any account through a feedback idea, until it was handed
 `document.createTextNode`. Before passing a prop to a library, check what the library does with a
 string. A block whose whole point is markup an author wrote (`block-include`, the math blocks) renders
 something the server sanitized or a library produced from a non-HTML input, never a prop's raw value.
+
+**A block's body is read as data, never run as code**, for the same reason. Some libraries' own
+loaders evaluate their source — WaveDrom's `eva`/`evaSource` hand it to `eval` / `new Function` so a
+diagram can be computed — which would run the page author's text in every reader's browser, and the
+CSP refuses it anyway. `block-wavedrom` parses with `json5` and calls `renderAny` itself. A library
+that draws markup from the body must also drop what could run: `block-wavedrom` relies on
+`renderAny`'s own sanitizing of label trees, `block-music` reads abcjs's HTML warnings back as text.
 
 **A prop that addresses a file is `type: 'file'`**, not a `string` flagged `url: true` —
 `block-pdf`, `block-media-player` and `block-asciinema`'s `src`, `block-infobox`'s `image`. The form

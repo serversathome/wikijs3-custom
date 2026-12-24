@@ -26,6 +26,7 @@ import { xwikiImporter } from './importXwiki.ts'
 import { mediawikiImporter } from './importMediawiki.ts'
 import { jobs } from './jobs.ts'
 import { liveNotes } from './liveNotes.ts'
+import { dataRooms } from './dataRooms.ts'
 import { locales } from './locales.ts'
 import { mail } from './mail.ts'
 import { mcp } from './mcp.ts'
@@ -88,6 +89,7 @@ export default {
   mediawikiImporter,
   jobs,
   liveNotes,
+  dataRooms,
   locales,
   mail,
   mcp,

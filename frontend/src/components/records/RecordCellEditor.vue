@@ -18,10 +18,10 @@
       @input="onTextInput" />
 
     <!-- ----------------------------- -->
-    <!-- Long text -->
+    <!-- Long text, markdown -->
     <!-- ----------------------------- -->
     <textarea
-      v-else-if="field.type === `longText`"
+      v-else-if="isMultilineText"
       ref="input"
       class="record-editor-textarea"
       :value="text"
@@ -248,9 +248,6 @@ import { useRecordSource } from '@/composables/recordSource'
  * grid's cursor goes next (Enter down, Tab right), and choices to add to the field in the same change.
  * Nothing is validated here beyond parsing what was typed: the server normalizes every value, and the
  * grid shows what it stored.
- *
- * Emits `draft` with the text as it is typed, which the grid shares with everybody else as a preview
- * of the cell being edited (`dev/specs/bases.md` §6.4).
  */
 
 const props = defineProps({
@@ -284,7 +281,7 @@ const props = defineProps({
   }
 })
 
-const emit = defineEmits(['commit', 'cancel', 'draft'])
+const emit = defineEmits(['commit', 'cancel'])
 
 const { t } = useI18n()
 const source = useRecordSource()
@@ -297,6 +294,8 @@ const input = ref(null)
 // ----------------------------------------
 
 const isLineInput = computed(() => ['text', 'number', 'url', 'email'].includes(props.field.type))
+/** Typed into a box of several lines, and stored as typed. */
+const isMultilineText = computed(() => ['longText', 'markdown'].includes(props.field.type))
 
 function initialTextOf() {
   if (props.initialText !== null) {
@@ -322,7 +321,6 @@ const text = ref(initialTextOf())
 
 function onTextInput(event) {
   text.value = event.target.value
-  emit('draft', text.value)
 }
 
 /** What was typed, as a value of the field. */
@@ -330,7 +328,7 @@ function parsedText() {
   if (!text.value.trim()) {
     return null
   }
-  if (props.field.type === 'text' || props.field.type === 'longText') {
+  if (props.field.type === 'text' || isMultilineText.value) {
     return text.value
   }
   return parseText(props.field, text.value, ctx.value) ?? undefined
@@ -491,7 +489,6 @@ const filteredOptions = computed(() => {
 function onQueryInput(event) {
   query.value = event.target.value
   activeIndex.value = 0
-  emit('draft', query.value)
 }
 
 function toggle(key) {
@@ -605,7 +602,7 @@ function emitCommit(value, move = null) {
 
 /** The value as edited, for whichever kind of editor this is. */
 function currentValue() {
-  if (isLineInput.value || props.field.type === 'longText') {
+  if (isLineInput.value || isMultilineText.value) {
     return parsedText()
   }
   if (props.field.type === 'date') {
@@ -658,7 +655,7 @@ function onKeydown(event) {
   }
   if (event.key === 'Enter') {
     if (
-      props.field.type === 'longText' &&
+      isMultilineText.value &&
       !event.ctrlKey &&
       !event.metaKey &&
       (event.shiftKey || props.mode === 'form')
@@ -706,9 +703,6 @@ onMounted(() => {
     // -> Typed over the cell: the caret after what was typed, not the whole text selected
     if (el?.setSelectionRange && props.initialText === null && isLineInput.value) {
       el.select()
-    }
-    if (props.initialText) {
-      emit('draft', props.initialText)
     }
   })
 })
@@ -776,6 +770,10 @@ onBeforeUnmount(() => {
   &.is-form > &-textarea {
     min-height: 120px;
     padding-block: 8px;
+  }
+  // -> Markdown is a document more often than a note: room for one
+  &.is-form.is-markdown > &-textarea {
+    min-height: 280px;
   }
   &-time {
     width: 110px;

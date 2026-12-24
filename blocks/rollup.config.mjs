@@ -5,6 +5,7 @@ import summary from 'rollup-plugin-summary'
 import terser from '@rollup/plugin-terser'
 import resolve from '@rollup/plugin-node-resolve'
 import commonjs from '@rollup/plugin-commonjs'
+import json from '@rollup/plugin-json'
 
 import * as glob from 'glob'
 
@@ -324,9 +325,13 @@ export function buildConfig({ only, outputDir = 'compiled' } = {}) {
       //    runs from a bare `npm run build` with no NODE_ENV set. Unstated, lit resolves to its
       //    development entry and every block ships the dev-mode warnings and asserts.
       resolve({ exportConditions: ['production'] }),
-      // -> A block's own code is ESM, but a library it pulls in need not be: mermaid reaches for dayjs,
-      //    which ships as UMD, and rollup has no notion of `module.exports` without this
+      // -> A block's own code is ESM, but a library it pulls in need not be: mermaid's ELK layout
+      //    reaches for elkjs, which ships as CommonJS, and rollup has no notion of `module.exports`
+      //    without this
       commonjs(),
+      // -> A library may `require()` data shipped as JSON: WaveDrom measures its labels against a
+      //    table of character widths in `char-width.json`
+      json(),
       terser({
         ecma: 2019,
         module: true

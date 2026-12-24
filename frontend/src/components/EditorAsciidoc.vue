@@ -351,6 +351,7 @@ import { useBlockCompletions } from '@/composables/blockCompletions'
 import {
   bindCollabEditor,
   isCollabActive,
+  pageSession,
   startCollabSession,
   stopCollabSession
 } from '@/composables/collab'
@@ -607,7 +608,11 @@ function insertAssetClb(opts) {
   let content = ''
   switch (opts.type) {
     case 'asset': {
-      const path = assetPath(opts.folderPath, opts.fileName)
+      const path = assetPath(
+        siteStore.assetLocalePrefix(opts.locale),
+        opts.folderPath,
+        opts.fileName
+      )
       if (opts.mimeType?.startsWith('image/')) {
         insertFiles([{ name: opts.title, url: path, isImage: true }], { focus: false })
         setTimeout(() => editor.focus(), 500)
@@ -1809,7 +1814,7 @@ onMounted(async () => {
       this cannot strand an author in a page they are unable to type in.
     */
     editor.updateOptions({ readOnly: true })
-    startCollabSession({ siteId: siteStore.id, pageId: pageStore.id })
+    startCollabSession(pageSession(siteStore.id, pageStore.id))
 
     /*
       Both handles are kept, and both are stopped by hand on the way out. A watcher created during
