@@ -20,6 +20,17 @@
         <blueprint-icon icon="parchment" />
         <w-item-section class="pr-2">{{ t('common.header.glossary') }}</w-item-section>
       </w-item>
+      <w-item clickable to="/_tags" @click="emit('navigate')">
+        <blueprint-icon icon="tags" />
+        <w-item-section class="pr-2">{{ t('tags.title') }}</w-item-section>
+      </w-item>
+      <!-- -> Only with a row to follow it: the one below closes the group above either way -->
+      <w-separator v-if="canUseDataRooms || liveNoteStore.canRead" class="my-2" inset />
+      <!-- -> The data rooms this account is in, for any account: who may create one is another matter -->
+      <w-item v-if="canUseDataRooms" clickable to="/_rooms" @click="emit('navigate')">
+        <blueprint-icon icon="lock" />
+        <w-item-section class="pr-2">{{ t('dataRoom.list.title') }}</w-item-section>
+      </w-item>
       <!--
         -> The notes this browser opened recently (`/_notes`), for whoever may open notes here: the
            site has them and this session holds `read:notes`. The header asks that answer at boot
@@ -29,10 +40,7 @@
         <blueprint-icon icon="note" />
         <w-item-section class="pr-2">{{ t('common.header.notes') }}</w-item-section>
       </w-item>
-      <w-item clickable to="/_tags" @click="emit('navigate')">
-        <blueprint-icon icon="tags" />
-        <w-item-section class="pr-2">{{ t('tags.title') }}</w-item-section>
-      </w-item>
+      <w-separator class="my-2" inset />
       <!--
         -> For everyone, as Tags is: the tools run in the browser and need nothing of the wiki. The
            one that does (broken links) is listed only to an account, and answered by the server.
@@ -49,14 +57,15 @@
 import { computed, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 
+import { useDataRoomAccessStore } from '@/stores/dataRoomAccess'
 import { useGlossaryStore } from '@/stores/glossary'
 import { useLiveNoteStore } from '@/stores/liveNote'
 import { useSiteStore } from '@/stores/site'
 import { useUserStore } from '@/stores/user'
 
 /**
- * The header's Library menu: the File Manager, the Glossary, recent live notes, the Tags page and
- * the Tools overlay.
+ * The header's Library menu: the File Manager, the Glossary and the Tags page, then data rooms and
+ * recent live notes, then the Tools overlay.
  *
  * Its own component, like `PageNewMenu`, because it is opened from two places -- the folder button on
  * a wide header, and a submenu of the overflow menu below 900px. `navigate` is emitted as a row acts,
@@ -69,6 +78,7 @@ const emit = defineEmits(['navigate'])
 
 // STORES
 
+const dataRoomAccessStore = useDataRoomAccessStore()
 const glossaryStore = useGlossaryStore()
 const liveNoteStore = useLiveNoteStore()
 const siteStore = useSiteStore()
@@ -83,6 +93,7 @@ const { t } = useI18n()
 const canUseFileManager = computed(
   () => userStore.can('write:assets') || userStore.can('write:pages')
 )
+const canUseDataRooms = computed(() => dataRoomAccessStore.isEnabled && userStore.authenticated)
 
 // WATCHERS
 

@@ -1,6 +1,8 @@
 import { and, asc, desc, eq, inArray, isNotNull, isNull, lt, sql } from 'drizzle-orm'
+import { pickBy } from 'es-toolkit/object'
 
 import { CustomError, htmlEscape } from '../helpers/common.ts'
+import { liveCondition, maySeeUnpublished } from '../helpers/publishing.ts'
 import {
   applyView,
   changesValueShape,
@@ -44,6 +46,8 @@ import {
   pages as pagesTable,
   users as usersTable
 } from '../db/schema.ts'
+
+import type { AccessActor } from './groups.ts'
 
 /** The database, or a transaction on it. */
 type Executor = typeof WIKI.db | Parameters<Parameters<typeof WIKI.db.transaction>[0]>[0]
@@ -173,6 +177,11 @@ export interface BaseChange {
 /** Who is committing, and what they may do. Decided by the caller — the route or the tool. */
 export interface CommitActor {
   id: string
+  /**
+   * The groups and permissions the committer reads with. What a batch derives from pages — the
+   * titles a conversion writes as text — is limited to what this actor may read
+   */
+  access: AccessActor
   mayEditStructure: boolean
   via?: string | null
 }
@@ -276,6 +285,12 @@ class CommitState {
   /** References written by this batch, checked to exist before it is committed. */
   userRefs = new Set<string>()
   pageRefs = new Set<string>()
+  /**
+   * Operations sent out otherwise than they are logged: without the values they replaced in deleted
+   * records. Those take `read:history`, which neither the sender nor anybody with the base open need
+   * have — and an undo putting them back would be refused, since a deleted record cannot be updated.
+   */
+  sent = new Map<BaseOp, BaseOp>()
 
   constructor(tx: Executor, base: BaseRow, actor: CommitActor) {
     this.tx = tx
@@ -430,6 +445,11 @@ class CommitState {
     }
     this.fullyLoaded.add(table.row.id)
     return [...this.records.values()].filter((record) => record.tableId === table.row.id)
+  }
+
+  /** Of values keyed by record id, those of records that are not deleted. */
+  ofLiveRecords<T>(values: Record<string, T>): Record<string, T> {
+    return pickBy(values, (_value, id) => !this.records.get(id)?.deleted) as Record<string, T>
   }
 
   record(table: TableState, recordId: unknown): RecordState {
@@ -842,7 +862,7 @@ class Bases {
       )
     }
     if (withRecords) {
-      const records = await this.loadRecords(table.id, tx)
+      const records = await this.loadRecords(table, tx)
       for (let i = 0; i < records.length; i += WRITE_CHUNK) {
         await tx.insert(baseRecordsTable).values(
           records.slice(i, i + WRITE_CHUNK).map((record) => {
@@ -921,13 +941,29 @@ class Bases {
       .sort(comparePositioned)
   }
 
-  /** A table's live records, in the table's order. */
-  async loadRecords(tableId: string, executor: Executor = WIKI.db): Promise<BaseRecord[]> {
+  /**
+   * A table's live records, in the table's order, with the cells of its live fields.
+   *
+   * A deleted field keeps its cells in the database, for `field.restore` to bring back, and they stop
+   * here: what is read is sent to anybody who may read the base, and written to storage. So never a
+   * source to write records back from, which would lose them — a commit loads its own (`CommitState`).
+   */
+  async loadRecords(
+    table: Pick<BaseTable, 'id' | 'fields'>,
+    executor: Executor = WIKI.db
+  ): Promise<BaseRecord[]> {
     const rows = await executor
       .select()
       .from(baseRecordsTable)
-      .where(and(eq(baseRecordsTable.tableId, tableId), isNull(baseRecordsTable.deletedAt)))
-    return rows.map(recordOf).sort(comparePositioned)
+      .where(and(eq(baseRecordsTable.tableId, table.id), isNull(baseRecordsTable.deletedAt)))
+    const live = new Set(table.fields.map((field) => field.id))
+    return rows
+      .map((row) => {
+        const record = recordOf(row)
+        const cells = pickBy(record.cells, (_value, fieldId) => live.has(fieldId)) as Cells
+        return { ...record, cells }
+      })
+      .sort(comparePositioned)
   }
 
   /**
@@ -958,8 +994,9 @@ class Bases {
       const tables = await this.loadStructure(baseId, tx)
       const records: Record<string, BaseRecord[]> = {}
       for (const tableId of tableIds) {
-        if (tables.some((table) => table.id === tableId)) {
-          records[tableId] = await this.loadRecords(tableId, tx)
+        const table = tables.find((t) => t.id === tableId)
+        if (table) {
+          records[tableId] = await this.loadRecords(table, tx)
         }
       }
       const [last] =
@@ -999,6 +1036,9 @@ class Bases {
   /**
    * The changes after `since`, for a client that missed some — a relay message lost, a socket that
    * dropped. Too many, and the client is told to reload instead (`complete: false`).
+   *
+   * This is the history, replaced values and deleted records included: only for a caller who may read
+   * that (`read:history`), which the route checks.
    */
   async changesSince(
     baseId: string,
@@ -1098,6 +1138,15 @@ class Bases {
     }
     if (!tableId) {
       return result
+    }
+    // The table must be one of this base's, live or deleted: fields and records carry no base id
+    // of their own, so the table id alone would reach into any base on any site.
+    const [table] = await WIKI.db
+      .select({ id: baseTablesTable.id })
+      .from(baseTablesTable)
+      .where(and(eq(baseTablesTable.id, tableId), eq(baseTablesTable.baseId, baseId)))
+    if (!table) {
+      throw commitError('tableNotFound', 'This table does not exist in this base.', 404)
     }
     const fields = await WIKI.db
       .select()
@@ -1218,7 +1267,7 @@ class Bases {
       //    while the broadcast tells everybody else only what to reload (`collab.baseChanged`)
       return {
         ...this.changeOf(row),
-        ops: applied,
+        ops: applied.map((op) => state.sent.get(op) ?? op),
         ...(bulk ? { tableIds: [...new Set([...tableIds, ...state.bulkTables])] } : {})
       }
     })
@@ -1448,6 +1497,9 @@ class Bases {
         }
         field.dirty = true
         result.before = before
+        if (result.cleared) {
+          state.sent.set(result, { ...result, cleared: state.ofLiveRecords(result.cleared) })
+        }
         return result
       }
       case 'field.convert': {
@@ -1470,7 +1522,7 @@ class Bases {
           )
         }
         const records = await state.loadAllRecords(table)
-        const ctx = await this.conversionContext(records, field.def)
+        const ctx = await this.conversionContext(records, field.def, state.actor.access)
         let options: FieldDef['options']
         try {
           options = conversionOptions(
@@ -1518,7 +1570,7 @@ class Bases {
         field.dirty = true
         state.bulk = true
         state.bulkTables.add(table.row.id)
-        return {
+        const result: BaseOp = {
           op: op.op,
           tableId: table.row.id,
           fieldId: field.def.id,
@@ -1526,6 +1578,11 @@ class Bases {
           options,
           before
         }
+        state.sent.set(result, {
+          ...result,
+          before: { ...before, cells: state.ofLiveRecords(beforeCells) }
+        })
+        return result
       }
       case 'field.move': {
         state.requireStructure()
@@ -1583,6 +1640,9 @@ class Bases {
         }
         field.deletedAt = null
         field.dirty = true
+        // -> Its values come back with it, and no client was sent them while it was deleted
+        state.bulk = true
+        state.bulkTables.add(table.row.id)
         // -> Restored as it was, so a client that never had it needs its definition
         const { position, ...def } = field.def
         return { op: op.op, tableId: table.row.id, fieldId: field.def.id, field: def, position }
@@ -1894,8 +1954,19 @@ class Bases {
     throw commitError('baseInvalidOp', `"${op.op}" is not an operation.`)
   }
 
-  /** What converting a user or page field to text needs: the names those ids are shown as. */
-  private async conversionContext(records: RecordState[], field: BaseField): Promise<FieldContext> {
+  /**
+   * What converting a user or page field to text needs: the names those ids are shown as.
+   *
+   * A conversion is the editor rewriting the base's own cells, and a cell may name a page the editor
+   * cannot read. Its title is written only when the editor may read the page — the same test
+   * `POST …/resolve` makes — and any other page becomes nothing, as a page that no longer exists does:
+   * text naming it would tell them, and every reader of the base after them, its title.
+   */
+  private async conversionContext(
+    records: RecordState[],
+    field: BaseField,
+    access: AccessActor
+  ): Promise<FieldContext> {
     if (field.type !== 'user' && field.type !== 'page') {
       return {}
     }
@@ -1910,23 +1981,40 @@ class Bases {
     const list = [...ids]
     for (let i = 0; i < list.length; i += 1000) {
       const chunk = list.slice(i, i + 1000)
-      const rows =
-        field.type === 'user'
-          ? await WIKI.db
-              .select({ id: usersTable.id, name: usersTable.name })
-              .from(usersTable)
-              .where(inArray(usersTable.id, chunk))
-          : await WIKI.db
-              .select({ id: pagesTable.id, name: pagesTable.title })
-              .from(pagesTable)
-              .where(inArray(pagesTable.id, chunk))
+      if (field.type === 'user') {
+        const rows = await WIKI.db
+          .select({ id: usersTable.id, name: usersTable.name })
+          .from(usersTable)
+          .where(inArray(usersTable.id, chunk))
+        for (const row of rows) {
+          names.set(row.id, row.name)
+        }
+        continue
+      }
+      const rows = await WIKI.db
+        .select({
+          id: pagesTable.id,
+          title: pagesTable.title,
+          siteId: pagesTable.siteId,
+          path: pagesTable.path,
+          locale: pagesTable.locale,
+          tags: pagesTable.tags,
+          isLive: sql<boolean>`${liveCondition(pagesTable)}`.mapWith(Boolean)
+        })
+        .from(pagesTable)
+        .where(inArray(pagesTable.id, chunk))
       for (const row of rows) {
-        names.set(row.id, row.name)
+        const ref = { siteId: row.siteId, path: row.path, locale: row.locale, tags: row.tags ?? [] }
+        // -> The committer is always a signed-in user, so an unpublished page is theirs to name
+        //    whenever they may edit it
+        if (
+          WIKI.models.groups.checkAccess(access, 'read:pages', ref) &&
+          (row.isLive || maySeeUnpublished(access, ref))
+        ) {
+          names.set(row.id, row.title)
+        }
       }
     }
-    // -> The name, not who may read it: a conversion is the base's editor rewriting the base's own
-    //    cells, and an editor may not see a page a cell points at. Text that names a page the editor
-    //    cannot read would tell them its title, so those stay as nothing rather than as a title
     return { nameOf: (_kind, id) => names.get(id) ?? '' }
   }
 
@@ -2100,7 +2188,7 @@ class Bases {
     const userIds = new Set<string>()
     const pageIds = new Set<string>()
     for (const table of snapshot.tables) {
-      const records = await this.loadRecords(table.id)
+      const records = await this.loadRecords(table)
       const refFields = table.fields.filter((f) => f.type === 'user' || f.type === 'page')
       for (const record of records) {
         if (record.createdBy) {
@@ -2238,9 +2326,16 @@ class Bases {
         push(field.name)
       }
       const searchable = table.fields.filter((f: BaseField) =>
-        ['text', 'longText', 'singleSelect', 'multipleSelect', 'labels', 'email', 'url'].includes(
-          f.type
-        )
+        [
+          'text',
+          'longText',
+          'markdown',
+          'singleSelect',
+          'multipleSelect',
+          'labels',
+          'email',
+          'url'
+        ].includes(f.type)
       )
       for (const record of table.records) {
         for (const field of searchable) {

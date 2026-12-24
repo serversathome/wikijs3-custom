@@ -36,10 +36,10 @@ The constraints this is written against:
 **Goals (the first release)**
 
 - A new page kind, created from New Page → **Base**, edited in place by everyone with `write:pages`
-  on it, live, with presence (who is here, which cell each person has selected).
+  on it, live, with presence (who is here).
 - **Tabs**: several tables in one base, which can be added, renamed, reordered, coloured, duplicated
   and deleted (deleted tabs can be restored).
-- **Field types**: text, long text, number, checkbox, date, single select, multiple select, labels,
+- **Field types**: text, long text, markdown, number, checkbox, date, single select, multiple select, labels,
   page, user, URL, email, and the system fields: created/updated time and created/updated by
   ([§5](#5-field-types)).
 - **Views per table**: grid, board (kanban) and gantt (roadmap), each with its own sort, filter,
@@ -220,13 +220,12 @@ see each other's work:
   broadcast. That is tens of milliseconds on the same instance, plus one NOTIFY hop on the other
   replica. A Yjs update between instances takes the same relay path, so the difference is the commit,
   which is small.
-- **Cursors, selections, who is in which tab, and what someone is typing** travel over awareness.
-  That is just as instant as it is in a live note ([§6.4](#64-presence)). A cell's committed value
-  changes when its editor closes, but the characters show up in other people's grids as they are
-  typed, as a preview.
+- **Who is here** travels over awareness, just as instantly as in a live note
+  ([§6.4](#64-presence)). A cell's value changes for everyone else when its editor closes and the
+  commit lands; what someone is typing is not shown as they type it.
 - **The one thing a CRDT would do better** is two people typing into the *same* cell at the same moment
-  and having their characters interleave. Here the later commit wins. Since the preview marks the cell
-  as "Alex is editing", this is rare in practice, and it is the same trade Airtable makes.
+  and having their characters interleave. Here the later commit wins, which is the same trade Airtable
+  makes.
 
 ---
 
@@ -244,7 +243,8 @@ choice id as opaque strings.
 | Type | Stored as | Options | Notes |
 | --- | --- | --- | --- |
 | `text` | string | `maxLength` (default 1,000) | One line. Trimmed. |
-| `longText` | string | | Multi-line. A restricted markdown subset, rendered with `createProseMarkdown` as glossary definitions are. Never HTML. Edited in a popup. Cap 100,000 chars. |
+| `longText` | string | | Multi-line plain text, drawn with its line breaks and nothing else. Edited in a popup. Cap 100,000 chars. |
+| `markdown` | string | | Multi-line. Basic markdown, stored as typed and rendered in the reader's browser with `createProseMarkdown` (`renderers/records.js`), as glossary definitions are. Never HTML. A cell shows the first line of its text without the markup; the record panel shows it rendered. Edited in a popup. Cap 100,000 chars. |
 | `number` | JSON number | `format` (`decimal` / `integer` / `percent` / `currency`), `precision`, `currency`, `min`, `max` | Display formatting only, never rounding on store. Shown with `Intl.NumberFormat` in the reader's locale. |
 | `checkbox` | `true` | | Unchecked is absent. There is no stored `false`, so the "one empty" rule holds. |
 | `date` | `"YYYY-MM-DD"` | `includeTime: false` | A `Temporal.PlainDate`. Never an instant ([§17](#17-gotchas)). |
@@ -344,8 +344,8 @@ What the server does with a batch, in one transaction:
 5. After commit: answers the sender with the change as applied — `{ seq, userId, at, ops, client }`,
    ops included even for a bulk change, since undoing it needs them — and broadcasts it to the room on
    this instance and, through the relay, on the other ones. A bulk change (a conversion, a duplicated
-   or restored table, more than 1,000 operations or 64 kB) is broadcast as `{ bulk, tableIds }`, and
-   clients reload those tables.
+   or restored table, a restored field, more than 1,000 operations or 64 kB) is broadcast as
+   `{ bulk, tableIds }`, and clients reload those tables.
 
 **A batch is all or nothing.** A paste of 300 cells is one batch and one change, so it is one undo
 step and one history line. If any operation in it is invalid, the batch is refused with the reason,
@@ -374,23 +374,20 @@ broadcast:
   on top. That is a rebase, and it is cheap because operations are per cell.
 
 A gap in `seq` (a missed broadcast, or a relay message lost) is detected by the client, which fetches
-`GET …/bases/:baseId/changes?since=<seq>` and fills it in. The relay can therefore lose a message
-without corrupting anyone's copy, which it cannot do for a live note.
+`GET …/bases/:baseId/changes?since=<seq>` and fills it in. A reader without `read:history`
+is not given the changes, only told that there are some, and reloads the base instead. The relay can
+therefore lose a message without corrupting anyone's copy, which it cannot do for a live note.
 
 ### 6.4 Presence
 
-Awareness carries `{ user: { id, name, color, avatar }, tableId, viewId, selection }`, where
-`selection` is a cell `{ recordId, fieldId }` or a range. The grid draws other people's selections as
-coloured cell borders with their name on hover, and the tab bar shows avatars on the tab each person
-is in. A reader (read-only connection) shares their presence so editors can see who is watching.
-Guests share none, as in live notes.
+Awareness carries `{ user: { id, name, color, hasAvatar } }` and nothing else. The base's header
+shows everybody else who has it open, one avatar per person however many tabs they have, up to six and
+then a count. A reader (read-only connection) shares their presence so editors can see who is
+watching. Guests share none, as in live notes.
 
-**Typing previews.** While a cell editor is open, awareness also carries
-`editing: { recordId, fieldId, draft }`, the uncommitted text, throttled to about 10 updates a second
-and capped at 1,000 characters. Other people's grids draw the draft in that cell, in the typist's
-colour, marked as being edited. The draft is never stored and never validated. It disappears when the
-editor closes, and the committed value then arrives as an ordinary change. This is what makes text
-entry feel live, as in a live note, without committing per keystroke.
+Where each person is — their table, their selected cell, what they are typing — is deliberately not
+shared: drawn on the tabs, the grid's cells and the board's cards it proved more distracting than
+useful.
 
 ### 6.5 Undo and redo
 
@@ -546,7 +543,12 @@ disappears from under the person typing.
 - Column resize, reorder, hide, freeze, and "add field" at the right edge. A field header menu holds
   sort, group, filter by this field, edit, duplicate, insert left/right, and delete.
 - A **record detail panel** (the row's "expand" button, and `?record=<id>` in the URL as a deep
-  link): every field as a form, the record's history in a second pane on request, plus its comments later
+  link), 1,280px wide where the base allows: the primary field as its heading, edited in place, and
+  every other field as a form in two columns — text, long text, markdown and URL fields in the wide
+  one, everything else in a narrower one beside it, each label above its value, one column under
+  the other on a narrow screen. The side column always ends with who created the record and when,
+  and who last modified it and when, whether or not the table has those fields (a field of one of
+  those types is shown there rather than in its own place). The record's history in a second pane on request, plus its comments later
   ([§18](#18-suggestions-and-later)).
 - A summary footer per column (count, filled, sum, average, min, max, earliest, latest), per view.
 - Grouping draws collapsible group header rows with the group's count and the footer summaries per
@@ -652,7 +654,8 @@ needed**, and none is proposed.
 
 | Action | Needs (on the base page) |
 | --- | --- |
-| See the base, follow it live, see its history | `read:pages` (and, while it is not live, `write:pages` or `manage:pages`, as for any unpublished page) |
+| See the base, follow it live | `read:pages` (and, while it is not live, `write:pages` or `manage:pages`, as for any unpublished page) |
+| See its history and its trash | `read:history` as well, as for page history |
 | Edit records (cells, add, delete, reorder, restore records) | `write:pages` |
 | Edit structure (tabs, fields, field types, choices, views) | `write:pages`, unless the base's **structure lock** is on, in which case `manage:pages` |
 | Turn the structure lock on or off | `manage:pages` |
@@ -753,7 +756,7 @@ edits elsewhere get nothing to suggest with here: they read the base.
 ### 12.1 Search
 
 The base's `searchContent` is derived from its data: the base title, tab names, field names, and the
-text of text, long text, select, labels and email cells (not numbers, dates, users or pages), capped at a
+text of text, long text, markdown, select, labels, email and URL cells (not numbers, dates, users or pages), capped at a
 fixed size. It is rebuilt at export cadence ([§13](#13-storage-targets)), so search lags live edits by
 a few minutes, and that is acceptable. A search hit opens the base.
 
@@ -810,7 +813,9 @@ REST, under `/_api/sites/:siteId/bases/:baseId`, page rules checked in the handl
 - `POST …/changes`, which takes the same operation batches the socket does, and goes through the same
   commit path, so the API cannot do anything the editor cannot and live rooms see API writes
   immediately.
-- `GET …/changes?since=` for history and gap fill.
+- `GET …/changes?since=` for gap fill. The changes are the history, so they are listed only with
+  `read:history`; without it the answer is empty and says whether anything was missed (`complete`), and
+  the client reloads.
 - `GET …/tables/:tableId/export.csv`, `POST …/tables/:tableId/import` (CSV, with a dry-run).
 
 MCP: `list_bases`, `get_base` (structure), `query_records` (read), `update_records` / `add_records`
@@ -952,7 +957,7 @@ Starting values, all in `base.yml` so an administrator can raise them:
 | Records per table | 20,000 | Everything is loaded into the browser. Past this, an Airtable-sized base needs server-side paging, which is a different design. |
 | Fields per table | 200 | |
 | Tabs per base | 50 | |
-| Cell size | text 1,000, long text 100,000 characters | |
+| Cell size | text 1,000, long text and markdown 100,000 characters | |
 | Operations per batch | 10,000 | A paste of a whole sheet |
 | Batches per connection | 20 per second, as a token bucket (`helpers/tokenBucket.ts`) | A runaway client |
 
@@ -975,8 +980,9 @@ Starting values, all in `base.yml` so an administrator can raise them:
   differs from Postgres collation. Server-side sorting is therefore done in JS on the fetched rows, not in
   SQL `ORDER BY`, at least for text.
 - **A deleted field keeps its cells.** `field.delete` only sets `deletedAt`, so restoring it brings its
-  values back. The cells are removed by the retention purge, or never. A CSV export, the API and search
-  ignore cells of deleted fields.
+  values back. The cells are removed by the retention purge, or never. A CSV export, the API, storage and
+  search ignore cells of deleted fields (`loadRecords` leaves them out), so a client cannot be
+  counted on to hold them, and `field.restore` is a bulk change: everybody reloads the table.
 - **A field id reused across a duplicate.** Duplicating a tab or a base makes new ids for everything and
   rewrites the cell keys and the view configs that name them. Missing one leaves a view pointing at
   another table's field.
@@ -985,10 +991,10 @@ Starting values, all in `base.yml` so an administrator can raise them:
 - **Restoring a page version does not restore the base.** Say so in the UI ([§7.5](#75-relation-to-page-history)).
 - **Leaking through references.** Page titles in page cells, user emails anywhere, and counts in
   embedded views. Also in **history**: a before/after value in a page cell is drawn under the same rule.
-- **Leaking through history after access changes?** No: history is the base's, and readers of the base may
-  read it. But a record copied in from elsewhere stays in history after it is deleted, which a careful
-  administrator may want to purge. A "purge record from history" action under `manage:pages` is a
-  possible addition.
+- **Leaking through history.** History holds what was overwritten and deleted, so every way of reading it
+  asks `read:history`, `changes?since=` included. A record copied in from elsewhere stays in history
+  after it is deleted, which a careful administrator may want to purge. A "purge record from history"
+  action under `manage:pages` is a possible addition.
 - **The structure lock and the API.** The API commit path has to apply the same check as the socket. Since
   both go through one commit function, put the check there, not in the socket handler.
 - **Undoing a type conversion** restores every cell's `before`, which on a big table is a big batch. It
@@ -1149,7 +1155,7 @@ dialog, dark mode).
 **Built**
 
 - Storage, the commit path, the change log, and the REST API (§4, §6.2, §12.6 without MCP).
-- The live room: changes, presence with cell selections and typing previews, gap fill, reload on refusal.
+- The live room: changes, presence, gap fill, reload on refusal.
 - Every field type in §5, conversions with the loss counted before they are made, removed choices
   cleared from cells.
 - Grid, board and timeline (§8), with sorting, filtering, grouping, summaries, hidden and resized and

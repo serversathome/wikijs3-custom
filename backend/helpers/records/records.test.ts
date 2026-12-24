@@ -133,9 +133,11 @@ describe('normalizeValue', () => {
     assert.equal(normalizeValue(field('number'), 0), 0)
   })
 
-  test('text is one line and trimmed, long text keeps its lines', () => {
+  test('text is one line and trimmed, long text and markdown keep their lines', () => {
     assert.equal(normalizeValue(field('text'), '  a\nb  '), 'a b')
     assert.equal(normalizeValue(field('longText'), 'a\r\nb  \n'), 'a\nb')
+    // -> Leading indentation is markdown (a code block, a nested list), so only the end is trimmed
+    assert.equal(normalizeValue(field('markdown'), '    code\r\n- item  \n'), '    code\n- item')
   })
 
   test('refuses a value of the wrong type rather than coercing it', () => {
@@ -253,6 +255,14 @@ describe('formatting', () => {
     assert.equal(formatValue(field('date'), '2026-03-31', {}, { plain: true }), '2026-03-31')
     assert.equal(formatValue(status, 'done'), 'Done')
   })
+
+  test("a moment is shown in the reader's zone, or in the field's own", () => {
+    const at = '2026-12-21T11:17:00.000Z'
+    const ctx = { locale: 'en-US', timeZone: 'America/New_York' }
+    assert.equal(formatValue(field('createdTime'), at, ctx), 'Dec 21, 2026, 6:17 AM')
+    const tokyo = field('date', { includeTime: true, timeZone: 'Asia/Tokyo' })
+    assert.equal(formatValue(tokyo, at, ctx), 'Dec 21, 2026, 8:17 PM')
+  })
 })
 
 describe('conversion', () => {
@@ -301,6 +311,13 @@ describe('conversion', () => {
     const multi = field('multipleSelect', { choices: status.options.choices })
     assert.deepEqual(convertValue(multi, field('labels'), ['todo', 'done']), ['To do', 'Done'])
     assert.deepEqual(convertValue(field('labels'), multi, ['done', 'Missing']), ['done'])
+  })
+
+  test('a page to text writes only the titles it is given, leaving no gap for the rest', () => {
+    const ctx = { nameOf: (_kind: 'user' | 'page', id: string) => (id === 'p1' ? 'Readable' : '') }
+    const pages = field('page', { multiple: true })
+    assert.equal(convertValue(pages, field('text'), ['p2', 'p1', 'p3'], ctx), 'Readable')
+    assert.equal(convertValue(field('page'), field('text'), 'p2', ctx), undefined)
   })
 
   test('anything to a checkbox is "there", except text that says no', () => {
